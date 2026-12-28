@@ -24,6 +24,11 @@ lsp-server = "0.7"
 url = "=2.5.2"
 unicode-width = { version = "0.2", default-features = false }
 
+# The TypeScript checker tests take over five times as long unoptimised. Tests
+# inherit this profile; overflow checks and debug assertions stay on.
+[profile.dev]
+opt-level = 2
+
 [dev-dependencies]
 wasm-encoder = { version = "=0.225.0", default-features = false }
 
