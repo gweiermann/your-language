@@ -149,6 +149,12 @@ impl ProducerState {
             state => vec![state],
         }
     }
+    /// Whether a branch still waits for its inputs.
+    fn is_waiting(&self) -> bool {
+        self.leaves()
+            .iter()
+            .any(|state| matches!(state, Self::Pending | Self::Conflict(_)))
+    }
 }
 
 #[derive(Clone)]
@@ -187,6 +193,12 @@ struct Producer<'a> {
     diagnostics: Vec<Diagnostic>,
     order: (usize, usize),
     approximate: bool,
+}
+impl Producer<'_> {
+    /// No later round changes a settled producer (`YL.Engine.evalRule_stable`).
+    fn is_settled(&self) -> bool {
+        !self.approximate && !self.state.is_waiting()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,10 +239,43 @@ impl Pattern {
             Self::Empty => false,
         }
     }
+    /// Every key or part of a key this settled value can still provide. An absent
+    /// slot rules out the whole tuple as a key, but not its other positions.
+    fn of_value(value: &SemanticValue) -> Self {
+        if let SemanticValue::Tuple(items) = value {
+            let parts = items.iter().map(Self::of_value).collect::<Vec<_>>();
+            let keys = parts
+                .iter()
+                .map(|part| match part {
+                    Self::Exact(key) => Some(key.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            return keys
+                .map(|keys| Self::Exact(QueryKey::Tuple(keys)))
+                .unwrap_or(Self::Tuple(parts));
+        }
+        match address(value, &Span::default()) {
+            Ok(Some(key)) => Self::Exact(key),
+            Ok(None) => Self::Empty,
+            Err(_) => Self::Any,
+        }
+    }
+    /// Whether at least one complete key matches.
+    fn is_possible(&self) -> bool {
+        match self {
+            Self::Any | Self::Exact(_) => true,
+            Self::Tuple(parts) => parts.iter().all(Self::is_possible),
+            Self::Union(parts) => parts.iter().any(Self::is_possible),
+            Self::Empty => false,
+        }
+    }
+    /// Exact: true if and only if one key matches both patterns
+    /// (`YL.Pat.overlaps_iff` in `proofs/`).
     fn overlaps(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Any, other) | (other, Self::Any) => other.is_possible(),
             (Self::Empty, _) | (_, Self::Empty) => false,
-            (Self::Any, _) | (_, Self::Any) => true,
             (Self::Exact(key), pattern) | (pattern, Self::Exact(key)) => pattern.matches(key),
             (Self::Union(parts), other) | (other, Self::Union(parts)) => {
                 parts.iter().any(|part| part.overlaps(other))
@@ -240,6 +285,60 @@ impl Pattern {
             }
         }
     }
+}
+
+fn union(mut patterns: Vec<Pattern>) -> Pattern {
+    let mut distinct = vec![];
+    for pattern in patterns.drain(..) {
+        match pattern {
+            Pattern::Any => return Pattern::Any,
+            Pattern::Empty => {}
+            pattern if distinct.contains(&pattern) => {}
+            pattern => distinct.push(pattern),
+        }
+    }
+    match distinct.len() {
+        0 => Pattern::Empty,
+        1 => distinct.remove(0),
+        _ => Pattern::Union(distinct),
+    }
+}
+
+/// Whether a match can still select this case, given what is known about its
+/// selectors. Unknown selectors and patterns may turn out equal or different.
+fn can_select(
+    cases: &[Case],
+    selected: usize,
+    values: &[(ExprId, Option<SemanticValue>)],
+    pattern_value: impl Fn(&ExprId) -> Option<SemanticValue>,
+) -> bool {
+    for (index, case) in cases.iter().enumerate() {
+        for alternative in &case.alternatives {
+            let mut certain = alternative.len() == values.len();
+            let excluded = alternative.iter().zip(values).any(|(pattern, (_, value))| {
+                let Some(pattern) = pattern else {
+                    return false;
+                };
+                match (pattern_value(pattern), value) {
+                    (Some(pattern), Some(value)) => !equal_values(&pattern, value),
+                    _ => {
+                        certain = false;
+                        false
+                    }
+                }
+            });
+            if excluded || alternative.len() != values.len() {
+                continue;
+            }
+            if index == selected {
+                return true;
+            }
+            if certain {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 /// Exact instantiated keys have a direct index. Partially known families retain
@@ -299,7 +398,9 @@ struct Trace {
     producers: BTreeSet<usize>,
     diagnostics: Vec<Diagnostic>,
     order: Option<(usize, usize)>,
-    branch_values: Vec<(ExprId, SemanticValue)>,
+    branch_values: Branch,
+    /// The result may still change although it is no longer pending: it read
+    /// `facts`, or an absent operand decided it while another one was unsettled.
     approximate: bool,
 }
 
@@ -318,6 +419,9 @@ impl Trace {
 }
 
 type Locals = BTreeMap<String, SemanticValue>;
+/// The selection of a match branch: the member each selector expression was
+/// narrowed to, or `None` while that selector is unsettled.
+type Branch = Vec<(ExprId, Option<SemanticValue>)>;
 type HypotheticalMemo = memo::Memo<(Outcome, Trace)>;
 struct FunctionMemo {
     function: String,
@@ -351,6 +455,10 @@ struct Engine<'a> {
     lifetime_plan: crate::image::query::lifetimes::QueryPlan,
     last_readers: BTreeMap<usize, BTreeSet<String>>,
     candidate_index: Option<CandidateIndex>,
+    /// Per producer, the branches its footprint was derived from.
+    producer_branches: Vec<Vec<Branch>>,
+    /// Per producer, the producers its footprint was derived from.
+    footprint_inputs: Vec<BTreeSet<usize>>,
     structural_templates: Option<Rc<structural::StructuralIndex>>,
     producer_versions: Vec<u64>,
     observations: Vec<Option<refinement::ObservedInputs>>,
@@ -465,6 +573,10 @@ fn primitive(name: &str) -> &str {
 const VALUE_NODE_LIMIT: usize = 16_384;
 const VALUE_BYTE_LIMIT: usize = 1024 * 1024;
 const DIAGNOSTIC_ANNOTATION_LIMIT: usize = 128;
+const MATCH_LIMIT: usize = 4096;
+/// Even a few rules may need many rounds: positive accumulation can add one fact
+/// per round. Larger programs get proportionally more.
+const MIN_PROPAGATION_ROUNDS: usize = 256;
 const FUNCTION_ALLOCATION_LIMIT: usize = 16 * 1024 * 1024;
 
 fn charge_function_allocation(
@@ -563,7 +675,11 @@ fn charge_function_trace(
         )?;
         charge_function_allocation(used, bytes.saturating_mul(2), span)?;
     }
-    for (_, value) in &trace.branch_values {
+    for value in trace
+        .branch_values
+        .iter()
+        .filter_map(|(_, value)| value.as_ref())
+    {
         charge_function_value(used, value, span)?;
     }
     for diagnostic in &trace.diagnostics {
@@ -885,6 +1001,8 @@ impl<'a> Engine<'a> {
                 .unwrap_or_else(|| crate::image::query::lifetimes::QueryPlan::compile(image)),
             last_readers: BTreeMap::new(),
             candidate_index: None,
+            producer_branches: vec![],
+            footprint_inputs: vec![],
             structural_templates: None,
             producer_versions: vec![],
             observations: vec![],
@@ -1199,6 +1317,7 @@ impl<'a> Engine<'a> {
             return Outcome::Ready(if all || facts {
                 SemanticValue::List(match value {
                     SemanticValue::Alternatives { values, .. } => values.clone(),
+                    SemanticValue::Absent => vec![],
                     value => vec![value.clone()],
                 })
             } else {
@@ -1321,6 +1440,23 @@ impl<'a> Engine<'a> {
         Ok(result)
     }
 
+    /// Evaluate in the context of one branch. Unless that yields a value, `trace`
+    /// keeps what was read: the missing input is what the caller has to wait for.
+    fn eval_branch(
+        &self,
+        expression: &ExprId,
+        owner: &Occurrence,
+        locals: &Locals,
+        context: &mut Trace,
+        trace: &mut Trace,
+    ) -> Result<Outcome, Diagnostic> {
+        let result = self.eval(expression, owner, locals, context);
+        if !matches!(result, Ok(Outcome::Ready(_))) {
+            trace.absorb(context);
+        }
+        result
+    }
+
     fn eval_inner(
         &self,
         expression: &ExprId,
@@ -1334,7 +1470,7 @@ impl<'a> Engine<'a> {
             .rev()
             .find(|(input, _)| input == expression)
         {
-            return Ok(Outcome::Ready(value.clone()));
+            return Ok(value.clone().map_or(Outcome::Pending, Outcome::Ready));
         }
         let ready = |value| Ok(Outcome::Ready(value));
         match &self.image.expressions[*expression as usize] {
@@ -1552,18 +1688,15 @@ impl<'a> Engine<'a> {
                     let mut next = vec![];
                     for (prefix, mut context) in rows {
                         let (candidates, narrowed) =
-                            match self.eval(input, owner, locals, &mut context)? {
+                            match self.eval_branch(input, owner, locals, &mut context, trace)? {
                                 Outcome::Ready(SemanticValue::Alternatives { values, .. }) => {
                                     distributed = true;
                                     (values, true)
                                 }
                                 Outcome::Ready(value) => (vec![value], false),
-                                pending => {
-                                    trace.absorb(&context);
-                                    return Ok(pending);
-                                }
+                                pending => return Ok(pending),
                             };
-                        if next.len().saturating_add(candidates.len()) > 4096 {
+                        if next.len().saturating_add(candidates.len()) > MATCH_LIMIT {
                             return Err(Diagnostic::error(
                                 "query.resource",
                                 "Value match alternatives exceed the evaluation limit",
@@ -1575,7 +1708,7 @@ impl<'a> Engine<'a> {
                             values.push(candidate.clone());
                             let mut branch = context.clone();
                             if narrowed {
-                                branch.branch_values.push((*input, candidate));
+                                branch.branch_values.push((*input, Some(candidate)));
                             }
                             next.push((values, branch));
                         }
@@ -1591,14 +1724,17 @@ impl<'a> Engine<'a> {
                             let mut matches = alternative.len() == values.len();
                             for (pattern, value) in alternative.iter().zip(&values) {
                                 if let Some(pattern) = pattern {
-                                    match self.eval(pattern, owner, locals, &mut context)? {
+                                    match self.eval_branch(
+                                        pattern,
+                                        owner,
+                                        locals,
+                                        &mut context,
+                                        trace,
+                                    )? {
                                         Outcome::Ready(pattern) => {
                                             matches &= equal_values(&pattern, value)
                                         }
-                                        pending => {
-                                            trace.absorb(&context);
-                                            return Ok(pending);
-                                        }
+                                        pending => return Ok(pending),
                                     }
                                 }
                             }
@@ -1615,7 +1751,8 @@ impl<'a> Engine<'a> {
                             owner.span.clone(),
                         )
                     })?;
-                    let outcome = self.eval(&selected, owner, locals, &mut context)?;
+                    let outcome =
+                        self.eval_branch(&selected, owner, locals, &mut context, trace)?;
                     trace.absorb(&context);
                     match outcome {
                         Outcome::Ready(value) => {
@@ -1688,8 +1825,13 @@ impl<'a> Engine<'a> {
         locals: &Locals,
         trace: &mut Trace,
     ) -> Result<Outcome, Diagnostic> {
-        let Expr::Tuple(parts) = &self.image.expressions[*expression as usize] else {
-            return self.eval(expression, owner, locals, trace);
+        let narrowed = trace
+            .branch_values
+            .iter()
+            .any(|(input, _)| input == expression);
+        let parts = match &self.image.expressions[*expression as usize] {
+            Expr::Tuple(parts) if !narrowed => parts,
+            _ => return self.eval(expression, owner, locals, trace),
         };
         let mut values = vec![];
         let mut cost = (1, 0);
@@ -1697,6 +1839,7 @@ impl<'a> Engine<'a> {
         for part in parts {
             match self.eval_key(part, owner, locals, trace)? {
                 Outcome::Ready(value) if address(&value, &owner.span)?.is_none() => {
+                    trace.approximate |= blocked.is_some();
                     return Ok(Outcome::Ready(SemanticValue::Absent));
                 }
                 Outcome::Ready(value) => {
@@ -1793,6 +1936,9 @@ impl<'a> Engine<'a> {
                         return Ok(Outcome::Ready(SemanticValue::Bool(false)))
                     }
                     (Opcode::Every, Outcome::Ready(SemanticValue::Bool(true))) => {}
+                    // A later element must not decide before an earlier one:
+                    // its answer would change once the earlier one settles.
+                    (Opcode::Every, Outcome::Pending) => return Ok(Outcome::Pending),
                     (_, Outcome::Pending) => pending = true,
                     (_, Outcome::Conflict(ids)) => return Ok(Outcome::Conflict(ids)),
                     _ => return Err(bad()),
@@ -1819,6 +1965,7 @@ impl<'a> Engine<'a> {
         for arg in args {
             match self.eval(arg, owner, locals, trace)? {
                 Outcome::Ready(SemanticValue::Absent) if strict => {
+                    trace.approximate |= blocked.is_some();
                     return Ok(Outcome::Ready(SemanticValue::Absent));
                 }
                 Outcome::Ready(value) => values.push(value),
@@ -2017,91 +2164,69 @@ impl<'a> Engine<'a> {
         Ok(Outcome::Ready(result))
     }
 
+    /// Every key this expression can still evaluate to, now or in a later round.
+    /// `YL.Engine.footprint_covers` in `proofs/` rests on this: a value missing here
+    /// would let a reader conclude absence too early. `consulted` collects the producers
+    /// the answer depends on.
     fn abstract_expr(
         &self,
         expr: &ExprId,
         owner: &Occurrence,
         locals: &Locals,
+        branch: &Branch,
+        consulted: &mut BTreeSet<usize>,
         depth: usize,
     ) -> Pattern {
         if depth > 24 {
             return Pattern::Any;
         }
-        let mut trace = Trace::default();
-        if let Ok(Outcome::Ready(value)) = self.eval(expr, owner, locals, &mut trace) {
-            if !trace.approximate {
-                if let Ok(key) = address(&value, &owner.span) {
-                    return key.map(Pattern::Exact).unwrap_or(Pattern::Empty);
-                }
-            }
+        if let Some((_, None)) = branch.iter().rev().find(|(input, _)| input == expr) {
+            return Pattern::Any;
+        }
+        if let Some(value) = self.settled_value(expr, owner, locals, branch, consulted) {
+            return Pattern::of_value(&value);
         }
         match &self.image.expressions[*expr as usize] {
             Expr::Block { result, .. } | Expr::BindingValue { result, .. } => {
-                self.abstract_expr(result, owner, locals, depth + 1)
+                self.abstract_expr(result, owner, locals, branch, consulted, depth + 1)
             }
             Expr::Index { value, index } => match &self.image.expressions[*value as usize] {
-                Expr::Tuple(values) | Expr::List(values) => values
-                    .get(*index)
-                    .map(|value| self.abstract_expr(value, owner, locals, depth + 1))
-                    .unwrap_or(Pattern::Empty),
+                Expr::Tuple(values) | Expr::List(values)
+                    if !branch.iter().any(|(input, _)| input == value) =>
+                {
+                    values
+                        .get(*index)
+                        .map(|value| {
+                            self.abstract_expr(value, owner, locals, branch, consulted, depth + 1)
+                        })
+                        .unwrap_or(Pattern::Empty)
+                }
                 _ => self
-                    .abstract_expr(value, owner, locals, depth + 1)
+                    .abstract_expr(value, owner, locals, branch, consulted, depth + 1)
                     .at_index(*index),
             },
             Expr::Tuple(values) => Pattern::Tuple(
                 values
                     .iter()
-                    .map(|value| self.abstract_expr(value, owner, locals, depth + 1))
+                    .map(|value| {
+                        self.abstract_expr(value, owner, locals, branch, consulted, depth + 1)
+                    })
                     .collect(),
             ),
             Expr::Call {
                 opcode: Opcode::Get,
                 args,
             } => {
-                let key = self.abstract_expr(&args[0], owner, locals, depth + 1);
-                let candidates = self
-                    .structural_templates
-                    .as_ref()
-                    .map(|index| index.candidates(&key))
-                    .unwrap_or_else(|| (0..self.producers.len()).collect::<Vec<_>>());
-                let candidates =
-                    candidates
-                        .into_iter()
-                        .map(|id| &self.producers[id])
-                        .filter(|producer| {
-                            matches!(
-                                producer.effect,
-                                Effect::Contribution(..) | Effect::Contributions(..)
-                            ) && key.overlaps(&producer.footprint)
-                        });
-                let mut possibilities = vec![];
-                for producer in candidates {
-                    if let Effect::Contribution(_, value) = &producer.effect {
-                        let pattern =
-                            self.abstract_expr(value, producer.owner, &Locals::new(), depth + 1);
-                        if matches!(pattern, Pattern::Any) {
-                            return Pattern::Any;
-                        }
-                        if !possibilities.contains(&pattern) {
-                            possibilities.push(pattern);
-                        }
-                    } else {
-                        return Pattern::Any;
-                    }
-                }
-                // No candidate can produce this key after discovery closes.
-                if possibilities.is_empty() {
-                    Pattern::Empty
-                } else {
-                    Pattern::Union(possibilities)
-                }
+                let key = self.abstract_expr(&args[0], owner, locals, branch, consulted, depth + 1);
+                self.abstract_contributions(&key, consulted, depth)
             }
             Expr::Call {
                 opcode: Opcode::Find,
                 args,
             } => {
-                let Ok(Outcome::Ready(SemanticValue::List(values))) =
-                    self.eval(&args[0], owner, locals, &mut Trace::default())
+                // Growing facts can still add an element to the searched list.
+                let Some(SemanticValue::List(values)) =
+                    self.settled_value(&args[0], owner, locals, branch, consulted)
                 else {
                     return Pattern::Any;
                 };
@@ -2109,44 +2234,255 @@ impl<'a> Engine<'a> {
                 else {
                     return Pattern::Any;
                 };
-                let mut candidates = vec![];
+                let mut possible = vec![];
                 for value in values {
                     let mut locals = locals.clone();
                     locals.insert(parameter.clone(), value.clone());
-                    let candidate = self.abstract_expr(body, owner, &locals, depth + 1);
-                    if matches!(candidate, Pattern::Any) {
+                    let pattern =
+                        self.abstract_expr(body, owner, &locals, branch, consulted, depth + 1);
+                    if matches!(pattern, Pattern::Any) {
                         return Pattern::Any;
                     }
-                    if !matches!(candidate, Pattern::Empty) && !candidates.contains(&candidate) {
-                        candidates.push(candidate);
+                    if !matches!(pattern, Pattern::Empty) && !possible.contains(&pattern) {
+                        possible.push(pattern);
                     }
                 }
-                if candidates.is_empty() {
-                    Pattern::Empty
-                } else {
-                    Pattern::Union(candidates)
-                }
+                union(possible)
             }
             _ => Pattern::Any,
         }
+    }
+
+    /// The value of an expression, if no later round can change it.
+    fn settled_value(
+        &self,
+        expression: &ExprId,
+        owner: &Occurrence,
+        locals: &Locals,
+        branch: &Branch,
+        consulted: &mut BTreeSet<usize>,
+    ) -> Option<SemanticValue> {
+        let mut trace = Trace {
+            branch_values: branch.clone(),
+            ..Trace::default()
+        };
+        let result = self.eval(expression, owner, locals, &mut trace);
+        consulted.extend(trace.producers);
+        match result {
+            Ok(Outcome::Ready(value)) if !trace.approximate => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Every value `get` can still return for one of these keys: assumptions,
+    /// what matching producers contribute now, and what unsettled ones may write.
+    fn abstract_contributions(
+        &self,
+        key: &Pattern,
+        consulted: &mut BTreeSet<usize>,
+        depth: usize,
+    ) -> Pattern {
+        let mut possible = vec![];
+        for (assumed, value) in &self.overrides {
+            if key.matches(assumed) {
+                possible.push(Pattern::of_value(value));
+            }
+        }
+        let candidates = self
+            .structural_templates
+            .as_ref()
+            .map(|index| index.candidates(key))
+            .unwrap_or_else(|| (0..self.producers.len()).collect::<Vec<_>>());
+        for id in candidates {
+            let producer = &self.producers[id];
+            let value = match &producer.effect {
+                Effect::Contribution(_, value) => Some(value),
+                Effect::Contributions(..) => None,
+                _ => continue,
+            };
+            if !key.overlaps(&producer.footprint) {
+                continue;
+            }
+            consulted.insert(id);
+            for state in producer.state.leaves() {
+                match state {
+                    ProducerState::Contribution(written, value) if key.matches(written) => {
+                        possible.push(Pattern::of_value(value));
+                    }
+                    ProducerState::Contributions(written, values) if key.matches(written) => {
+                        possible.extend(values.iter().map(Pattern::of_value));
+                    }
+                    _ => {}
+                }
+            }
+            if producer.is_settled() {
+                continue;
+            }
+            let Some(value) = value else {
+                return Pattern::Any;
+            };
+            for branch in &self.producer_branches[id] {
+                let locals = Locals::new();
+                match self.abstract_expr(
+                    value,
+                    producer.owner,
+                    &locals,
+                    branch,
+                    consulted,
+                    depth + 1,
+                ) {
+                    // Following the other branches of a cycle of reads as well
+                    // would take exponential time.
+                    Pattern::Any => return Pattern::Any,
+                    pattern => possible.push(pattern),
+                }
+            }
+        }
+        union(possible)
+    }
+
+    /// The branches in which a producer can still act. A reread selector has a
+    /// different value in each of them, and so may the key and the value.
+    fn possible_branches(
+        &self,
+        producer: &Producer<'a>,
+        consulted: &mut BTreeSet<usize>,
+    ) -> Vec<Branch> {
+        if !producer
+            .guards
+            .iter()
+            .any(|guard| matches!(guard, Guard::Case { .. }))
+        {
+            return vec![vec![]];
+        }
+        let consulted = RefCell::new(consulted);
+        let settled = |expression: &ExprId, branch: &Branch| {
+            let mut consulted = consulted.borrow_mut();
+            self.settled_value(
+                expression,
+                producer.owner,
+                &Locals::new(),
+                branch,
+                &mut consulted,
+            )
+        };
+        // Evaluation reports an exceeded limit. Until then every selector stays
+        // unknown, which excludes no key.
+        let unknown = || {
+            vec![producer
+                .guards
+                .iter()
+                .flat_map(|guard| match guard {
+                    Guard::Case { inputs, .. } => inputs.clone(),
+                    Guard::If(..) => vec![],
+                })
+                .map(|input| (input, None))
+                .collect()]
+        };
+        let mut branches: Vec<Branch> = vec![vec![]];
+        for guard in &producer.guards {
+            let mut next = vec![];
+            for branch in branches {
+                match guard {
+                    Guard::If(condition, expected) => {
+                        let excluded = match settled(condition, &branch) {
+                            Some(SemanticValue::Bool(value)) => value != *expected,
+                            Some(SemanticValue::Absent) => true,
+                            _ => false,
+                        };
+                        if !excluded {
+                            next.push(branch);
+                        }
+                    }
+                    Guard::Case {
+                        inputs,
+                        cases,
+                        selected,
+                    } => {
+                        let mut rows = vec![branch];
+                        for input in inputs {
+                            rows = rows
+                                .into_iter()
+                                .flat_map(|row| {
+                                    let members = match settled(input, &row) {
+                                        Some(SemanticValue::Alternatives { values, .. }) => {
+                                            values.into_iter().map(Some).collect()
+                                        }
+                                        value => vec![value],
+                                    };
+                                    members.into_iter().map(move |member| {
+                                        let mut row = row.clone();
+                                        row.push((*input, member));
+                                        row
+                                    })
+                                })
+                                .take(MATCH_LIMIT + 1)
+                                .collect();
+                            if rows.len() > MATCH_LIMIT {
+                                return unknown();
+                            }
+                        }
+                        next.extend(rows.into_iter().filter(|row| {
+                            let values = &row[row.len() - inputs.len()..];
+                            can_select(cases, *selected, values, |pattern| settled(pattern, row))
+                        }));
+                    }
+                }
+                if next.len() > MATCH_LIMIT {
+                    return unknown();
+                }
+            }
+            branches = next;
+        }
+        branches
     }
 
     fn infer_footprints(&mut self) -> bool {
         // Refinement itself may read keys whose candidate sets are changing.
         // Never let yesterday's exact index exclude a newly possible writer.
         self.candidate_index = None;
+        let mut footprint_inputs = vec![BTreeSet::new(); self.producers.len()];
+        self.producer_branches = self
+            .producers
+            .iter()
+            .zip(&mut footprint_inputs)
+            .map(|(producer, consulted)| match producer.effect {
+                Effect::Contribution(..) | Effect::Contributions(..) => {
+                    self.possible_branches(producer, consulted)
+                }
+                _ => vec![],
+            })
+            .collect();
         // Start with conservative structural patterns and refine with discovered
         // candidates. A pending tuple component never becomes definite absence.
         let footprints = self
             .producers
             .iter()
-            .map(|producer| match &producer.effect {
+            .zip(&self.producer_branches)
+            .zip(&mut footprint_inputs)
+            .map(|((producer, branches), consulted)| match &producer.effect {
                 Effect::Contribution(key, _) | Effect::Contributions(key, _) => {
-                    self.abstract_expr(key, producer.owner, &Locals::new(), 0)
+                    let locals = Locals::new();
+                    union(
+                        branches
+                            .iter()
+                            .map(|branch| {
+                                self.abstract_expr(
+                                    key,
+                                    producer.owner,
+                                    &locals,
+                                    branch,
+                                    consulted,
+                                    0,
+                                )
+                            })
+                            .collect(),
+                    )
                 }
                 _ => Pattern::Empty,
             })
             .collect::<Vec<_>>();
+        self.footprint_inputs = footprint_inputs;
         let mut changed = false;
         for (producer, footprint) in self.producers.iter_mut().zip(footprints) {
             changed |= producer.footprint != footprint;
@@ -2170,50 +2506,52 @@ impl<'a> Engine<'a> {
         &self,
         guard: &Guard,
         owner: &Occurrence,
-        mut trace: Trace,
+        mut context: Trace,
+        trace: &mut Trace,
     ) -> Result<Vec<(Outcome, Trace)>, Diagnostic> {
+        let locals = Locals::new();
         match guard {
             Guard::If(condition, expected) => {
-                let outcome = match self.eval(condition, owner, &Locals::new(), &mut trace)? {
-                    Outcome::Ready(SemanticValue::Bool(value)) => {
-                        Outcome::Ready(SemanticValue::Bool(value == *expected))
-                    }
-                    Outcome::Ready(SemanticValue::Absent) => {
-                        Outcome::Ready(SemanticValue::Bool(false))
-                    }
-                    Outcome::Ready(_) => {
-                        return Err(Diagnostic::error(
-                            "query.condition",
-                            "An if condition must be boolean",
-                            owner.span.clone(),
-                        ))
-                    }
-                    value => value,
-                };
-                Ok(vec![(outcome, trace)])
+                let outcome =
+                    match self.eval_branch(condition, owner, &locals, &mut context, trace)? {
+                        Outcome::Ready(SemanticValue::Bool(value)) => {
+                            Outcome::Ready(SemanticValue::Bool(value == *expected))
+                        }
+                        Outcome::Ready(SemanticValue::Absent) => {
+                            Outcome::Ready(SemanticValue::Bool(false))
+                        }
+                        Outcome::Ready(_) => {
+                            return Err(Diagnostic::error(
+                                "query.condition",
+                                "An if condition must be boolean",
+                                owner.span.clone(),
+                            ))
+                        }
+                        value => value,
+                    };
+                Ok(vec![(outcome, context)])
             }
             Guard::Case {
                 inputs,
                 cases,
                 selected,
             } => {
-                let mut rows = vec![(vec![], trace)];
-                let mut blocked = vec![];
+                // An unsettled selector blocks its row, but the other selectors still
+                // narrow it: a nested condition may only rule the row out if it
+                // does so for every member the settled selectors distribute over.
+                let mut rows = vec![(vec![], context, None)];
                 for input in inputs {
                     let mut next = vec![];
-                    for (prefix, mut context) in rows {
-                        let candidates =
-                            match self.eval(input, owner, &Locals::new(), &mut context)? {
+                    for (prefix, mut context, blocked) in rows {
+                        let (candidates, blocked) =
+                            match self.eval_branch(input, owner, &locals, &mut context, trace)? {
                                 Outcome::Ready(SemanticValue::Alternatives { values, .. }) => {
-                                    values
+                                    (values.into_iter().map(Some).collect(), blocked)
                                 }
-                                Outcome::Ready(value) => vec![value],
-                                pending => {
-                                    blocked.push((pending, context));
-                                    continue;
-                                }
+                                Outcome::Ready(value) => (vec![Some(value)], blocked),
+                                pending => (vec![None], blocked.or(Some(pending))),
                             };
-                        if next.len().saturating_add(candidates.len()) > 4096 {
+                        if next.len().saturating_add(candidates.len()) > MATCH_LIMIT {
                             return Err(Diagnostic::error(
                                 "query.resource",
                                 "Match alternatives exceed the evaluation limit",
@@ -2225,19 +2563,31 @@ impl<'a> Engine<'a> {
                             context.branch_values.push((*input, value.clone()));
                             let mut values = prefix.clone();
                             values.push(value);
-                            next.push((values, context));
+                            next.push((values, context, blocked.clone()));
                         }
                     }
                     rows = next;
                 }
-                for (values, mut context) in rows {
+                let mut results = vec![];
+                for (values, mut context, blocked) in rows {
+                    let values = values.into_iter().collect::<Option<Vec<_>>>();
+                    let (None, Some(values)) = (&blocked, values) else {
+                        results.push((blocked.unwrap_or(Outcome::Pending), context));
+                        continue;
+                    };
                     let mut outcome = Outcome::Ready(SemanticValue::Bool(false));
                     'cases: for (index, case) in cases.iter().enumerate() {
                         for alternative in &case.alternatives {
                             let mut matches = alternative.len() == values.len();
                             for (pattern, value) in alternative.iter().zip(&values) {
                                 if let Some(pattern) = pattern {
-                                    match self.eval(pattern, owner, &Locals::new(), &mut context)? {
+                                    match self.eval_branch(
+                                        pattern,
+                                        owner,
+                                        &locals,
+                                        &mut context,
+                                        trace,
+                                    )? {
                                         Outcome::Ready(pattern) => {
                                             matches &= equal_values(&pattern, value)
                                         }
@@ -2254,9 +2604,9 @@ impl<'a> Engine<'a> {
                             }
                         }
                     }
-                    blocked.push((outcome, context));
+                    results.push((outcome, context));
                 }
-                Ok(blocked)
+                Ok(results)
             }
         }
     }
@@ -2271,14 +2621,19 @@ impl<'a> Engine<'a> {
         for guard in &producer.guards {
             let mut next = vec![];
             for (previous, context) in contexts {
-                for (outcome, context) in self.guard_branches(guard, producer.owner, context)? {
+                for (outcome, context) in
+                    self.guard_branches(guard, producer.owner, context, trace)?
+                {
                     trace.absorb(&context);
                     match outcome {
-                        Outcome::Ready(SemanticValue::Bool(false)) => {}
+                        Outcome::Ready(SemanticValue::Bool(false)) => {
+                            // Decided although an outer condition is unsettled.
+                            trace.approximate |= !matches!(previous, Outcome::Ready(_));
+                        }
                         Outcome::Ready(_) => next.push((previous.clone(), context)),
                         blocked => next.push((blocked, context)),
                     }
-                    if next.len() > 4096 {
+                    if next.len() > MATCH_LIMIT {
                         return Err(Diagnostic::error(
                             "query.resource",
                             "Nested match alternatives exceed the evaluation limit",
@@ -2295,9 +2650,12 @@ impl<'a> Engine<'a> {
             let state = match guard {
                 Outcome::Pending => ProducerState::Pending,
                 Outcome::Conflict(ids) => ProducerState::Conflict(ids),
-                _ => self.evaluate_effect(producer, &mut context)?,
+                _ => {
+                    let state = self.evaluate_effect(producer, &mut context);
+                    trace.absorb(&context);
+                    state?
+                }
             };
-            trace.absorb(&context);
             if states.contains(&state) || matches!(state, ProducerState::Absent) {
                 continue;
             }
@@ -2360,11 +2718,15 @@ impl<'a> Engine<'a> {
             }
             states.push(state);
         }
-        Ok(match states.len() {
+        let state = match states.len() {
             0 => ProducerState::Absent,
             1 => states.remove(0),
             _ => ProducerState::Many(states),
-        })
+        };
+        // A waiting producer is open with or without the mark. Producers that wait
+        // for each other would hand the mark around and never converge.
+        trace.approximate &= !state.is_waiting();
+        Ok(state)
     }
 
     fn evaluate_effect(
@@ -2376,22 +2738,26 @@ impl<'a> Engine<'a> {
             Effect::Contribution(key, value) | Effect::Contributions(key, value) => {
                 let key = match self.eval_key(key, producer.owner, &Locals::new(), trace)? {
                     Outcome::Ready(value) => address(&value, &producer.span)?,
-                    Outcome::Pending => {
-                        // A missing value cannot contribute even to a pending key.
-                        return Ok(
+                    // A missing value contributes nothing, whatever its key becomes.
+                    blocked => {
+                        let missing =
                             match self.eval(value, producer.owner, &Locals::new(), trace)? {
-                                Outcome::Ready(SemanticValue::Absent) => ProducerState::Absent,
-                                Outcome::Ready(SemanticValue::List(values))
-                                    if values.is_empty()
-                                        && matches!(producer.effect, Effect::Contributions(..)) =>
-                                {
-                                    ProducerState::Absent
+                                Outcome::Ready(SemanticValue::Absent) => true,
+                                Outcome::Ready(SemanticValue::List(values)) => {
+                                    values.is_empty()
+                                        && matches!(producer.effect, Effect::Contributions(..))
                                 }
-                                _ => ProducerState::Pending,
-                            },
-                        );
+                                _ => false,
+                            };
+                        if missing {
+                            trace.approximate = true;
+                            return Ok(ProducerState::Absent);
+                        }
+                        return Ok(match blocked {
+                            Outcome::Conflict(ids) => ProducerState::Conflict(ids),
+                            _ => ProducerState::Pending,
+                        });
                     }
-                    Outcome::Conflict(ids) => return Ok(ProducerState::Conflict(ids)),
                 };
                 let Some(key) = key else {
                     return Ok(ProducerState::Absent);
@@ -2655,10 +3021,15 @@ impl<'a> Engine<'a> {
             .collect(|entry| entry.snapshot_dependent);
     }
 
+    fn propagation_rounds(&self) -> usize {
+        (self.producers.len() + 1)
+            .saturating_mul(8)
+            .max(MIN_PROPAGATION_ROUNDS)
+    }
+
     fn settle(&mut self) -> Vec<Diagnostic> {
         let mut failures = BTreeMap::new();
-        let limit = (self.producers.len() + 1).saturating_mul(8).max(32);
-        for _ in 0..limit {
+        for _ in 0..self.propagation_rounds() {
             self.observation_budget.set(self.observed_bytes());
             let states = self
                 .producers
@@ -2680,6 +3051,8 @@ impl<'a> Engine<'a> {
                         }
                         Err(error) => {
                             success = false;
+                            // A later round may still evaluate it successfully.
+                            trace.approximate = true;
                             failures.insert(id, error);
                             ProducerState::Absent
                         }
@@ -2738,6 +3111,23 @@ impl<'a> Engine<'a> {
         diagnostics
     }
 
+    /// Diagnostics of the occurrences whose contributions are in use.
+    fn sibling_diagnostics(&self, producers: &BTreeSet<usize>) -> Vec<usize> {
+        let owners = producers
+            .iter()
+            .map(|id| self.producers[*id].owner.id)
+            .collect::<BTreeSet<_>>();
+        self.producers
+            .iter()
+            .enumerate()
+            .filter(|(_, producer)| {
+                owners.contains(&producer.owner.id)
+                    && matches!(producer.effect, Effect::Diagnostic { .. })
+            })
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     fn hypothetical(
         &self,
         key: &SemanticValue,
@@ -2775,6 +3165,8 @@ impl<'a> Engine<'a> {
             lifetime_plan: self.lifetime_plan.clone(),
             last_readers: self.last_readers.clone(),
             candidate_index: None,
+            producer_branches: vec![],
+            footprint_inputs: vec![],
             structural_templates: self.structural_templates.clone(),
             producer_versions: vec![0; self.producers.len()],
             observations: vec![None; self.producers.len()],
@@ -2877,34 +3269,25 @@ impl<'a> Engine<'a> {
             producer.waits.clear();
             producer.diagnostics.clear();
             producer.approximate = false;
+            // The caller's footprints describe the caller's facts. An assumption
+            // can turn a dynamic key into one they exclude.
+            producer.footprint = Pattern::Any;
         }
         copy.infer_footprints();
         // Demand only producers of the requested answer and the producers read
         // while evaluating them. Replaying unrelated hypothetical callers would
         // recursively invoke the same query despite no dependency on its result.
         let mut active = BTreeSet::new();
-        let mut converged = false;
+        let mut dependencies = BTreeMap::new();
+        let mut demanded = None;
         let mut failures = BTreeMap::new();
-        for _ in 0..(copy.producers.len() + 1).saturating_mul(8).max(32) {
+        for _ in 0..copy.propagation_rounds() {
             let mut root_trace = Trace::default();
             copy.lookup(&key, all, false, &mut root_trace);
             let old_count = active.len();
-            active.extend(root_trace.producers);
+            active.extend(root_trace.producers.iter().copied());
             if checked {
-                let owners: BTreeSet<_> = active
-                    .iter()
-                    .map(|id| copy.producers[*id].owner.id)
-                    .collect();
-                active.extend(
-                    copy.producers
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(id, producer)| {
-                            (owners.contains(&producer.owner.id)
-                                && matches!(producer.effect, Effect::Diagnostic { .. }))
-                            .then_some(id)
-                        }),
-                );
+                active.extend(copy.sibling_diagnostics(&active));
             }
             let mut changed = old_count != active.len();
             let mut updates = vec![];
@@ -2916,6 +3299,7 @@ impl<'a> Engine<'a> {
                         state
                     }
                     Err(error) => {
+                        reads.approximate = true;
                         failures.insert(id, error);
                         ProducerState::Absent
                     }
@@ -2926,8 +3310,9 @@ impl<'a> Engine<'a> {
             for (id, state, reads) in updates {
                 changed |= copy.producers[id].state != state;
                 let old_count = active.len();
-                active.extend(reads.producers);
+                active.extend(reads.producers.iter().copied());
                 changed |= old_count != active.len();
+                dependencies.insert(id, reads.producers);
                 copy.producers[id].state = state;
                 copy.producers[id].reads = reads.reads;
                 copy.producers[id].waits = reads.waits;
@@ -2936,26 +3321,53 @@ impl<'a> Engine<'a> {
                 copy.producers[id].approximate = reads.approximate;
             }
             changed |= copy.infer_footprints();
+            // The answer waits for a key that is still unknown, so what decides
+            // that key is demanded as well.
+            let old_count = active.len();
+            for id in active.clone() {
+                active.extend(copy.footprint_inputs[id].iter().copied());
+            }
+            changed |= old_count != active.len();
             if !changed {
-                converged = true;
+                demanded = Some(root_trace.producers);
                 break;
             }
         }
-        if !converged {
+        let Some(mut demanded) = demanded else {
             return Err(Diagnostic::error(
                 "query.nonconvergent",
                 "Hypothetical query propagation did not converge",
                 span.clone(),
             ));
+        };
+        // Early rounds also demanded producers whose key was still unknown. Only
+        // those the settled answer depends on may fail or annotate it. What a
+        // settled producer writes no longer depends on what decided its key.
+        loop {
+            let mut next = BTreeSet::new();
+            for id in &demanded {
+                next.extend(&dependencies[id]);
+                if !copy.producers[*id].is_settled() {
+                    next.extend(&copy.footprint_inputs[*id]);
+                }
+            }
+            if checked {
+                next.extend(copy.sibling_diagnostics(&demanded));
+            }
+            let old_count = demanded.len();
+            demanded.extend(next);
+            if demanded.len() == old_count {
+                break;
+            }
         }
-        if let Some(error) = failures.into_values().next() {
+        if let Some((_, error)) = failures.into_iter().find(|(id, _)| demanded.contains(id)) {
             return Err(error);
         }
         let mut answer_trace = Trace::default();
         let result = copy.lookup(&key, all, false, &mut answer_trace);
         let mut receipts = vec![];
         if checked && matches!(result, Outcome::Ready(_)) {
-            for id in &active {
+            for id in &demanded {
                 for leaf in copy.producers[*id].state.leaves() {
                     if let ProducerState::Diagnostic(diagnostic) = leaf {
                         let mut diagnostic = diagnostic.clone();
@@ -2996,7 +3408,7 @@ impl<'a> Engine<'a> {
         // Dependencies on shared reads remain visible to the caller. All writes
         // and diagnostic contributions live only in the isolated calculation.
         let mut shared_reads = BTreeSet::new();
-        for producer in &copy.producers {
+        for producer in demanded.iter().map(|id| &copy.producers[*id]) {
             shared_reads.extend(
                 producer
                     .reads

@@ -5,7 +5,8 @@
 //! This retires evaluation work, not publicly exported fact roots.
 use super::structural::StructuralIndex;
 use super::{
-    address, Effect, Engine, Expr, ExprId, Locals, Occurrence, Outcome, Pattern, QueryKey, Trace,
+    Branch, Effect, Engine, Expr, ExprId, Guard, Locals, Occurrence, Pattern, Producer, QueryKey,
+    SemanticValue,
 };
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -25,7 +26,9 @@ impl Engine<'_> {
             .enumerate()
             .filter_map(|(id, producer)| match producer.effect {
                 Effect::Contribution(key, _) | Effect::Contributions(key, _) => {
-                    Some((id, self.structural_shape(key, producer.owner, 0)))
+                    let branch = self.unnarrowed_selectors(producer);
+                    let shape = self.structural_shape(key, producer.owner, &branch, 0);
+                    Some((id, shape))
                 }
                 _ => None,
             })
@@ -33,30 +36,64 @@ impl Engine<'_> {
         self.structural_templates = Some(Rc::new(StructuralIndex::new(patterns)));
     }
 
+    /// Match selectors whose value differs between branches or is not known yet.
+    fn unnarrowed_selectors(&self, producer: &Producer<'_>) -> Branch {
+        let mut branch = Branch::new();
+        for guard in &producer.guards {
+            let Guard::Case { inputs, .. } = guard else {
+                continue;
+            };
+            for input in inputs {
+                let settled = !self.lifetime_plan.reads_store(&[*input])
+                    && self
+                        .settled_value(
+                            input,
+                            producer.owner,
+                            &Locals::new(),
+                            &branch,
+                            &mut BTreeSet::new(),
+                        )
+                        .is_some_and(|value| !matches!(value, SemanticValue::Alternatives { .. }));
+                if !settled {
+                    branch.push((*input, None));
+                }
+            }
+        }
+        branch
+    }
+
     /// Only query-free values become exact template constraints. A pending query
     /// is a hole, while known later tuple positions remain usable discriminators.
-    fn structural_shape(&self, expression: ExprId, owner: &Occurrence, depth: usize) -> Pattern {
-        if depth > 24 {
+    fn structural_shape(
+        &self,
+        expression: ExprId,
+        owner: &Occurrence,
+        branch: &Branch,
+        depth: usize,
+    ) -> Pattern {
+        if depth > 24 || branch.iter().any(|(input, _)| *input == expression) {
             return Pattern::Any;
         }
         if !self.lifetime_plan.reads_store(&[expression]) {
-            if let Ok(Outcome::Ready(value)) =
-                self.eval(&expression, owner, &Locals::new(), &mut Trace::default())
-            {
-                if let Ok(key) = address(&value, &owner.span) {
-                    return key.map(Pattern::Exact).unwrap_or(Pattern::Empty);
-                }
+            if let Some(value) = self.settled_value(
+                &expression,
+                owner,
+                &Locals::new(),
+                branch,
+                &mut BTreeSet::new(),
+            ) {
+                return Pattern::of_value(&value);
             }
         }
         match &self.image.expressions[expression as usize] {
             Expr::Tuple(parts) => Pattern::Tuple(
                 parts
                     .iter()
-                    .map(|part| self.structural_shape(*part, owner, depth + 1))
+                    .map(|part| self.structural_shape(*part, owner, branch, depth + 1))
                     .collect(),
             ),
             Expr::Block { result, .. } | Expr::BindingValue { result, .. } => {
-                self.structural_shape(*result, owner, depth + 1)
+                self.structural_shape(*result, owner, branch, depth + 1)
             }
             _ => Pattern::Any,
         }
