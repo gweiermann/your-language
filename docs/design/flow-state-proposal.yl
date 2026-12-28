@@ -1,0 +1,250 @@
+/**
+ * FLOW STATE — simple merge proposal, not a runnable language project.
+ *
+ * Author-facing model: output := merge(input, localChanges).
+ * Inputs are immutable query views. Indexing and lifetime planning remain proposed.
+ */
+import { contribute, get, choose, isPresent } from "core/query"
+
+/**
+ * AUTHOR-FACING PROPOSAL — illustrative grammar, not a complete definition.
+ * Statement, Reference and Expression stand for the language's other grammar.
+ * createLexicalScope is supplied by std/references; the flow helpers shown here
+ * are proposed library contracts, NOT exports already available from std/flow.
+ *
+ * sequence(owner, children)
+ * @param owner Syntax identity of this enclosing occurrence, not its declaration.
+ * @param children Ordered list of child occurrence identities; order means the
+ *                 language's evaluation order, not an arbitrary AST traversal.
+ * @returns The last child's accumulated OUTPUT view, or owner's INPUT view for
+ *          an empty list. It connects children but does not publish owner output.
+ *
+ * owner input -> first child input ... first child output
+ *             -> next child input ... next child output -> returned view
+ *
+ * forwardOutput(owner, state)
+ * @param owner Syntax occurrence whose output is being defined.
+ * @param state Immutable accumulated query view to publish as that output.
+ */
+node Program = statements: Statement* {
+    semantics {
+        createLexicalScope(self)
+        startFlow(self)
+        result := sequence(self, statements)
+        forwardOutput(self, result)
+    }
+}
+
+/**
+ * startFlow(owner) is the proposed entry-seeding operation used by Program.
+ * @param owner Root syntax occurrence receiving an empty initial input view.
+ * Nested blocks MUST NOT call startFlow: their input comes from their parent.
+ * Their lexical scope affects name lookup, not whether earlier flow is retained.
+ */
+node Block =
+    "{"
+    statements: Statement*
+    "}"
+{
+    semantics {
+        createLexicalScope(self)
+        finalState := sequence(self, statements)
+        forwardOutput(self, finalState)
+    }
+}
+
+/**
+ * Assignment reads its children in order, validates the allowed write type, then
+ * contributes its change. It does not update a global mutable "current state".
+ *
+ * getReference(lhs)
+ * @param lhs Reference occurrence for the assignment target.
+ * @returns Its resolved DECLARATION identity, preserving lexical shadowing.
+ *
+ * getInput(owner)
+ * @param owner Syntax occurrence whose pre-children input is requested.
+ * @returns Its incoming immutable query view. sequence uses this as its start;
+ *          assignment needs sequence's result instead to preserve child effects.
+ *
+ * getWriteType(ref)
+ * @param ref Stable declaration identity; not the target's current narrowed type.
+ * @returns The declared/allowed write restriction under the language's policy.
+ *
+ * typeOf(expression)
+ * @param expression Child occurrence whose type this language's typing rules infer.
+ * @returns Its language-owned type descriptor, possibly still pending.
+ *
+ * checkAssignable(assigned, allowed, source)
+ * @param assigned Language-owned type descriptor inferred for the right side.
+ * @param allowed Language-owned write restriction of the target declaration.
+ * @param source Syntax occurrence providing the diagnostic's highlighted span.
+ *
+ * contributeOutput(owner, input, ref, assigned)
+ * @param owner Syntax occurrence whose final output is being defined.
+ * @param input Accumulated view AFTER children, including initializer effects.
+ * @param ref Stable declaration identity receiving the new current value type.
+ * @param assigned Language-owned type descriptor for that new current value.
+ * @returns No value; publishes merge(input, this assignment's local changes).
+ */
+node Assignment =
+    lhs: Reference
+    "="
+    rhs: Expression
+    ";"
+{
+    semantics {
+        ref := getReference(lhs)
+        input := sequence(self, [lhs, rhs])
+        allowed := getWriteType(ref)
+        assigned := typeOf(rhs)
+        checkAssignable(assigned, allowed, rhs)
+        contributeOutput(self, input, ref, assigned)
+    }
+}
+
+/** Identifies the input point of one parsed syntax occurrence. */
+export symbol incoming
+
+/** Identifies the output point of one parsed syntax occurrence. */
+export symbol outgoing
+
+/**
+ * Slot for local type facts. A complete key is (point, typeSlot, declarationID).
+ * point is an occurrence-specific flow identity, such as (statement, outgoing).
+ * declarationID identifies a binding, not its spelling or a reference occurrence.
+ */
+export symbol typeSlot
+
+/** Slot associating a flow point with its accumulated immutable query view. */
+export symbol accumulatedState
+
+/**
+ * Authored view representation, not engine-recognized type policy:
+ * (View::local, point) reads one namespace of local facts.
+ * (View::merged, input, changes) prefers changes and otherwise reads input.
+ * A view is a small description, not a full copy of every binding's type.
+ */
+enum View {
+    local
+    merged
+}
+
+/**
+ * @param node Syntax identity of one parsed occurrence in this analysis.
+ * @returns (node, incoming), the identity of its input flow point, not its map.
+ */
+export operation before(node) = (node, incoming)
+
+/**
+ * @param node Syntax identity of one parsed occurrence in this analysis.
+ * @returns (node, outgoing), the identity of its output flow point, not its map.
+ */
+export operation after(node) = (node, outgoing)
+
+/**
+ * @param point Flow-point identity owning these local changes in this analysis.
+ * @returns A query view of facts keyed (point, typeSlot, declarationID).
+ *          Missing facts mean no local change; pending facts remain pending.
+ */
+export operation localChangesAt(point) = (View::local, point)
+
+/**
+ * Combines accumulated input with local changes, without mutating either.
+ *
+ * @param input Existing immutable query view, local or previously merged.
+ * @param localChanges Immutable query view containing this step's replacements.
+ *                     It may depend on types that have not settled yet.
+ * @returns A new view: local changes override input for their declaration keys;
+ *          all other declarations retain their input types.
+ *
+ * Meaning cannot depend on cache hits. This cheap tuple still needs the proposed
+ * indexing work to avoid long recursive searches.
+ */
+export operation merge(input, localChanges) = (View::merged, input, localChanges)
+
+/**
+ * @param point Flow-point identity receiving ONE local fact in this analysis.
+ * @param ref Stable declaration identity, distinct from name text/use-site ID.
+ * @param valueType Language-owned type descriptor, including literal or union
+ *                  descriptors if the language defines them. Unknown, if used,
+ *                  is an explicit descriptor; it is not absence or pending.
+ *
+ * contribute adds a fact; it does not overwrite another contribution. Different
+ * statements use distinct point keys. Conflicting local facts remain conflicts;
+ * their combination requires an explicit authored type policy.
+ */
+export operation writeType(point, ref, valueType) {
+    contribute((point, typeSlot, ref), valueType)
+}
+
+/**
+ * @param view Immutable query-view descriptor returned by merge/localChangesAt.
+ * @param ref Stable declaration identity selecting WHICH binding is queried.
+ * @returns Its accumulated type, absent for a settled missing binding, or pending
+ *          while required producers are unresolved. The view determines WHERE.
+ */
+export operation typeAt(view, ref) = match (view[0]) {
+    View::local => get((view[1], typeSlot, ref)),
+    View::merged => mergedTypeAt(view[1], view[2], ref)
+}
+
+/**
+ * @param input Earlier immutable query view, unchanged by this lookup.
+ * @param changes Local-change query view at the later point.
+ * @param ref Stable declaration identity whose type is requested.
+ * @returns The local replacement if present, otherwise the earlier type.
+ *
+ * A pending replacement stays pending: isPresent cannot turn it into a settled
+ * false. choose reads the earlier view only when no local replacement exists.
+ */
+operation mergedTypeAt(input, changes, ref) {
+    replacement := typeAt(changes, ref)
+    return choose(isPresent(replacement), replacement, typeAt(input, ref))
+}
+
+/**
+ * @param point Flow-point identity whose accumulated view is being defined.
+ * @param input Immutable accumulated query view arriving at this point.
+ *
+ * The expression is simply: output := merge(input, localChanges).
+ * Contributing one view associates its result with this point; it does not pin
+ * every fully materialized cache result forever or copy all inherited facts.
+ */
+export operation defineOutput(point, input) {
+    output := merge(input, localChangesAt(point))
+    contribute((point, accumulatedState), output)
+}
+
+/**
+ * @param point Flow-point identity identifying WHERE the accumulated view is read.
+ * @returns The associated view; pending while its defining contribution settles.
+ *          Missing settled wiring must be diagnosed, not treated as empty state.
+ */
+export operation stateAt(point) = get((point, accumulatedState))
+
+/**
+ * PROPOSED EFFICIENT QUERY EXECUTION — NOT YET IMPLEMENTED BY THIS FILE:
+ *
+ * The engine should cache merged views by identity and analysis dependencies,
+ * sharing unchanged input bindings instead of copying all V bindings at each of
+ * N points. Warm cache retrieval may be O(1); full copying still costs O(N * V).
+ * Plain recursive typeAt above can still perform long cold searches. Recognizing
+ * arbitrary authored tuple tags as indexable views is NOT automatic: a generic
+ * query-view/indexing contract still needs agreement, without hardcoded View tags.
+ *
+ * Compilation can discover reader/writer families; concrete parsed programs and
+ * dynamic dependencies supply actual instances and a conservative runtime fallback.
+ * Publish a completed result only after its relevant writers settle. Retain it
+ * through its last planned/live reader; checkpoints keep selected scopes/views
+ * rooted. Do not pin every point automatically. LSP-published results need stable,
+ * owned exports independent of retired temporary caches. GC remains deferred.
+ *
+ * Branch joins combine alternative types using authored policy; sequential merge
+ * instead prefers replacements. Namespace enumeration is not provided by getAll
+ * (which reads an exact key). Branch joins and efficient indexing remain follow-up
+ * design, and loops additionally need fixed-point evaluation and possible widening.
+ * Leaving a block preserves outer writes; lexical lookup hides its locals. An if
+ * need not create a lexical scope. Function bodies need separate input seeding
+ * for parameters/captures; defining one does not execute it. Semantic connections
+ * never invoke runtime hooks.
+ */
