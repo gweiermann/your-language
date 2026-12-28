@@ -63,6 +63,19 @@ Every attempted match owns its captures, diagnostics, projection markers, and
 occurrences. Backtracking discards the attempted match as a whole. Shared
 executable tables stay immutable; per-source bookkeeping belongs to the session.
 
+## Query evaluation
+
+`src/semantics/queries.rs` settles contributions round by round. A *footprint* is
+the pattern of keys a producer can still write; a lookup waits for every producer
+whose footprint matches. `src/semantics/queries/refinement.rs` keeps footprints
+current without recomputing all of them.
+
+`proofs/` contains a Lean model of this engine with proofs that settled answers
+stay correct, and [its README](https://github.com/gweiermann/your-language/blob/main/proofs/README.md)
+maps the model to the source. `tests/query_model.rs` compares the engine with
+programs the model has solved. Comments that name a `YL.` theorem mark code the
+proofs depend on: change the model together with it.
+
 ## Tests and changes
 
 Compiler and frontend unit tests live beside their domain modules. Public API,
