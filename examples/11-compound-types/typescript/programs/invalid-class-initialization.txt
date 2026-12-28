@@ -1,0 +1,13 @@
+class MissingDefault { value: number; }
+class MissingBranch {
+    value: number;
+    constructor(flag: boolean) { if (flag) { this.value = 1; } }
+}
+class EarlyReturn {
+    value: number;
+    constructor(flag: boolean) { if (flag) { return; } this.value = 1; }
+}
+class ReadBeforeWrite {
+    value: number;
+    constructor() { const before = this.value; this.value = 1; }
+}

@@ -1,0 +1,5 @@
+function convert(value: number): string;
+function convert(value: string): number;
+function convert(value: number | string): number | string { return value; }
+const text: string = convert(1);
+const numeric: number = convert("hello");

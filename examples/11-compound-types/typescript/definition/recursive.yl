@@ -1,0 +1,119 @@
+// Isolated authored prototype: finite named references, lazy definition lookup,
+// and coinductive comparison. This module does not alter the capstone parser.
+import { contribute, get, choose, equal, isPresent, map, filter, flatten, every, zip, lookup, tail } from "core/query"
+import { Type, Comparison, isAssignableTo, isIdenticalTo, genericType, numberType, stringType, undefinedType, unionType, intersectionType, tupleType, listType, structType, fieldType, parameterType, parameterValue, parameterOptional, parameterRest, parameterSpec, functionType, promiseType, constructorType, readonlyType } from "./typing"
+
+export enum Recursive { named }
+export symbol namedDefinitions
+
+export operation namedType(identity, arguments = []) {
+    return (Recursive::named, (identity, arguments))
+}
+
+export operation defineNamedType(identity, parameters, body) {
+    contribute((identity, namedDefinitions), genericType(parameters, body))
+}
+
+export operation resolveNamedType(value, preceding = []) {
+    return choose(equal(value[0], Recursive::named), choose(isPresent(filter(preceding, identity => equal(identity, value[1][0]))[0]), absent, resolveNamedDefinition(value, preceding)), value)
+}
+
+operation resolveNamedDefinition(value, preceding) {
+    definition := get((value[1][0], namedDefinitions))
+    return choose(isPresent(definition), resolveNamedType(substituteNamedType(definition[1], zip(definition[0], value[1][1])), flatten([preceding, [value[1][0]]])), absent)
+}
+
+export operation substituteNamedType(value, substitutions) {
+    return match (value[0]) {
+    Recursive::named => namedType(value[1][0], map(value[1][1], argument => substituteNamedType(argument, substitutions))),
+    Type::parameter => choose(isPresent(lookup(substitutions, value[1])), lookup(substitutions, value[1]), value),
+    Type::tuple => preserveReadonly(value, tupleType(map(value[1], element => parameterSpec(substituteNamedType(parameterValue(element), substitutions), parameterOptional(element), parameterRest(element))))),
+    Type::list => preserveReadonly(value, listType(substituteNamedType(value[1], substitutions))),
+    Type::struct => structType(map(value[1], field => substituteField(field, substitutions))),
+    Type::union => unionType(map(value[1], member => substituteNamedType(member, substitutions))),
+    Type::intersection => intersectionType(map(value[1], member => substituteNamedType(member, substitutions))),
+    Type::function => functionType(map(value[1][0], parameter => parameterSpec(substituteNamedType(parameterValue(parameter), substitutions), parameterOptional(parameter), parameterRest(parameter))), substituteNamedType(value[1][1], substitutions)),
+    Type::constructor => constructorType(map(value[1][0], parameter => parameterSpec(substituteNamedType(parameterValue(parameter), substitutions), parameterOptional(parameter), parameterRest(parameter))), substituteNamedType(value[1][1], substitutions)),
+    Type::promise => promiseType(substituteNamedType(value[1], substitutions)),
+    _ => value
+}
+}
+
+operation preserveReadonly(original, result) {
+    return choose(equal(original[2], true), readonlyType(result), result)
+}
+operation substituteField(field, substitutions) {
+    return fieldType(field[0], substituteNamedType(field[1], substitutions), equal(field[2], true), equal(field[3], true), choose(isPresent(field[4]), field[4], stringType()), equal(field[5], true), choose(isPresent(field[6]), field[6], "public"), field[7])
+}
+operation fieldAt(fields, name) {
+    return filter(fields, field => equal(field[0], name))[0]
+}
+operation seenPair(visited, actual, expected) {
+    return isPresent(filter(visited, pair => equal(pair[0], actual) && equal(pair[1], expected))[0])
+}
+
+export operation recursiveIsAssignableTo(actual, expected) {
+    return recursiveCompare(actual, expected, Comparison::assignable, [])
+}
+export operation recursiveIsIdenticalTo(actual, expected) {
+    return recursiveCompare(actual, expected, Comparison::identical, [])
+}
+
+operation recursiveCompare(actual, expected, mode, visited) {
+    return choose(equal(actual, expected), true, choose(seenPair(visited, actual, expected), true, compareExpanded(resolveNamedType(actual), resolveNamedType(expected), mode, flatten([visited, [(actual, expected)]]))))
+}
+
+operation compareExpanded(actual, expected, mode, visited) {
+    return choose(isPresent(actual) && isPresent(expected), match (actual[0], expected[0]) {
+    Type::union, _ => every(actual[1], member => recursiveCompare(member, expected, mode, visited)),
+    _, Type::union => isPresent(filter(expected[1], member => recursiveCompare(actual, member, mode, visited))[0]),
+    _, Type::intersection => every(expected[1], member => recursiveCompare(actual, member, mode, visited)),
+    Type::intersection, _ => isPresent(filter(actual[1], member => recursiveCompare(member, expected, mode, visited))[0]),
+    Type::struct, Type::struct => compareRecursiveFields(actual, expected, mode, visited),
+    Type::list, Type::list => (!equal(actual[2], true) || equal(expected[2], true)) && recursiveCompare(actual[1], expected[1], mode, visited),
+    Type::tuple, Type::tuple => compareRecursiveTuple(actual[1], expected[1], mode, visited),
+    Type::tuple, Type::list => every(actual[1], element => recursiveCompare(parameterValue(element), expected[1], mode, visited)),
+    Type::promise, Type::promise => recursiveCompare(actual[1], expected[1], mode, visited),
+    Type::function, Type::function | Type::constructor, Type::constructor => compareRecursiveFunction(actual, expected, mode, visited),
+    _ => choose(equal(mode, Comparison::identical), isIdenticalTo(actual, expected), isAssignableTo(actual, expected))
+}, false)
+}
+
+operation compareRecursiveFields(actual, expected, mode, visited) {
+    return every(expected[1], field => recursiveField(actual, field, mode, visited)) && choose(equal(mode, Comparison::identical), every(actual[1], field => isPresent(fieldAt(expected[1], field[0]))), true)
+}
+operation recursiveField(actual, expected, mode, visited) {
+    field := fieldAt(actual[1], expected[0])
+    return choose(isPresent(field), (!equal(field[2], true) || equal(expected[2], true)) && recursiveCompare(field[1], expected[1], mode, visited), equal(expected[2], true) && equal(mode, Comparison::assignable))
+}
+operation compareRecursiveTuple(actual, expected, mode, visited) {
+    return match (isPresent(actual[0]), isPresent(expected[0])) {
+    false, false => true,
+    true, true => recursiveCompare(parameterValue(actual[0]), parameterValue(expected[0]), mode, visited) && compareRecursiveTuple(tail(actual), tail(expected), mode, visited),
+    _ => false
+}
+}
+operation compareRecursiveFunction(actual, expected, mode, visited) {
+    return compareRecursiveParameters(actual[1][0], expected[1][0], mode, visited) && choose(equal(mode, Comparison::assignable) && equal(expected[1][1][0], Type::void), true, recursiveCompare(actual[1][1], expected[1][1], mode, visited))
+}
+operation compareRecursiveParameters(actual, expected, mode, visited) {
+    return match (isPresent(actual[0]), isPresent(expected[0])) {
+    false, false => true,
+    false, true => equal(mode, Comparison::assignable),
+    true, false => !isPresent(filter(actual, parameter => !parameterOptional(parameter) && !parameterRest(parameter))[0]),
+    true, true => choose(equal(mode, Comparison::identical), recursiveCompare(parameterValue(actual[0]), parameterValue(expected[0]), mode, visited), recursiveCompare(parameterValue(expected[0]), parameterValue(actual[0]), mode, visited)) && compareRecursiveParameters(tail(actual), tail(expected), mode, visited)
+}
+}
+
+export operation recursivePropertyType(value, name) {
+    resolved := resolveNamedType(value)
+    return match (resolved[0]) {
+        Type::struct => optionalRead(fieldAt(resolved[1], name)),
+        Type::union => choose(every(resolved[1], member => isPresent(recursivePropertyType(member, name))), unionType(map(resolved[1], member => recursivePropertyType(member, name))), absent),
+        Type::intersection => intersectionType(filter(map(resolved[1], member => recursivePropertyType(member, name)), item => isPresent(item))),
+        _ => absent
+    }
+}
+operation optionalRead(field) {
+    return choose(isPresent(field), choose(equal(field[2], true), unionType([field[1], undefinedType()]), field[1]), absent)
+}

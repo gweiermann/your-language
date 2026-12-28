@@ -1,0 +1,12 @@
+class SuperBase { value: number = 1; }
+class BeforeSuper extends SuperBase {
+    constructor() { const value = this.value; super(); }
+}
+class MissingSuper extends SuperBase { constructor() { } }
+class ConditionalSuper extends SuperBase {
+    constructor(flag: boolean) { if (flag) { super(); } }
+}
+class ReturningSuper extends SuperBase {
+    constructor(flag: boolean) { if (flag) { return; } super(); }
+}
+class VoidReturnSuper extends SuperBase { constructor() { return super(); } }

@@ -1,0 +1,45 @@
+import { error } from "core/diagnostics"
+import { ancestors, contribute, find, get, getEarlier, isPresent, equal, choose, text } from "core/query"
+import { declareName, declarations, referenceIdentity, nameSymbol, reassignableSymbol } from "std/references"
+import { typeOf } from "./typing"
+
+symbol varScope
+export symbol bindingKind
+symbol firstBindingType
+
+export operation markVarScope(target) { contribute((target, varScope), target) }
+
+operation ownerOf(name) {
+    return find(ancestors(name), ancestor => get((ancestor, varScope)))
+}
+
+export operation declareBinding(target, name, kind) {
+    variable := equal(text(kind), "var")
+    owner := ownerOf(name)
+    previous := choose(variable, getEarlier((owner, declarations, text(name))), absent)
+    reference := choose(isPresent(previous), previous, target)
+    when variable {
+        when !isPresent(previous) { contribute((owner, declarations, text(name)), target) }
+        contribute((name, referenceIdentity), reference)
+        contribute((target, referenceIdentity), reference)
+        contribute((target, nameSymbol), text(name))
+        contribute((target, reassignableSymbol), true)
+        when isPresent(previous) && (equal(get((previous, bindingKind)), "let") || equal(get((previous, bindingKind)), "const")) { error("A var declaration cannot redeclare a block scoped binding", name) }
+        when !isPresent(owner) { error("A var declaration has no function or program scope", name) }
+    }
+    else { declareName(target, name, reassignable = !equal(text(kind), "const")) }
+    contribute((target, bindingKind), text(kind))
+    return reference
+}
+
+export operation firstBinding(target, reference) {
+    return equal(target, reference)
+}
+
+export operation recordBindingType(target, reference, descriptor) {
+    when equal(target, reference) { contribute((reference, firstBindingType), descriptor) }
+}
+
+export operation priorBindingType(target, reference) {
+    return choose(equal(target, reference), absent, choose(isPresent(get((reference, firstBindingType))), get((reference, firstBindingType)), typeOf(reference)))
+}

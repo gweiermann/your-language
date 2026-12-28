@@ -1,0 +1,7 @@
+type Pair<A, B = A> = [A, B];
+type Box<T = number> = { value: T; };
+type Wrapped<T = number, U = Box<T>> = U;
+let pair: Pair<string> = ["left", "right"];
+let wrapped: Wrapped<string> = { value: "yes" };
+type ObjectPair<T extends { name: string; }> = [T, T];
+let named: ObjectPair<{ name: string; }> = [{ name: "Ada" }, { name: "Grace" }];

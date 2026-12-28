@@ -1,0 +1,2 @@
+type Person = { name: string; age?: number; };
+let person: Required<Person> = { name: "Ada" };

@@ -1,0 +1,53 @@
+import { error } from "core/diagnostics"
+import { choose, equal, isPresent, map, text, filter, get } from "core/query"
+import { declareName } from "std/references"
+import { Name, keyword } from "./lexical"
+import { Annotation } from "./types"
+import { Expression } from "./expression"
+import { inheritFunctionMetadata, contextualize } from "./functions"
+import { recordDeclaration, assignedFlowType, flowChange } from "./flow"
+import { declareBinding, firstBinding, recordBindingType, priorBindingType } from "./bindings-policy"
+import { Type, Comparison, annotateWithType, typeOf, restrictWritesTo, numberType, anyType, undefinedType, listType, unionType, widenType, compareTypes, isAssignableTo, isIdenticalTo, reportDifference } from "./typing"
+
+operation inferredBinding(value, constant) {
+    return match (value[0]) {
+    Type::tuple => choose(equal(value[2], true), value, listType(unionType(map(value[1], item => widenType(item))))),
+    Type::struct => widenType(value),
+    _ => choose(constant, value, widenType(value))
+}
+}
+
+pattern VariableInitializer = "=" value: Expression
+
+export node LetDeclaration =
+    kind: (keyword("let") | keyword("const") | keyword("var"))
+    name: Name
+    annotation: Annotation?
+    initializer: VariableInitializer?
+    ";"
+{
+    semantics {
+        constant := equal(text(kind), "const")
+        ref := declareBinding(self, name, kind)
+        inferred := choose(isPresent(initializer), inferredBinding(typeOf(initializer.value), constant), anyType())
+        proposed := choose(isPresent(annotation), typeOf(annotation), inferred)
+        prior := priorBindingType(self, ref)
+        declared := choose(isPresent(prior), prior, proposed)
+        when firstBinding(self, ref) {
+            annotateWithType(ref, declared)
+            restrictWritesTo(ref, declared)
+            recordBindingType(self, ref, declared)
+        }
+        when isPresent(prior) && isPresent(annotation) && !isIdenticalTo(proposed, prior) { error("Subsequent variable declarations must have the same type", annotation) }
+        inheritFunctionMetadata(ref, initializer.value)
+        when isPresent(annotation) { contextualize(initializer.value, typeOf(annotation)) }
+        when (firstBinding(self, ref) || isPresent(initializer)) && (!equal(text(kind), "var") || isPresent(initializer)) {
+            recordDeclaration(self, ref, choose(isPresent(initializer), assignedFlowType(typeOf(initializer.value), declared), declared), isPresent(initializer), get((initializer.value, flowChange)))
+        }
+        when constant && !isPresent(initializer) { error("A const declaration requires an initializer", name) }
+        when (isPresent(annotation) || isPresent(prior)) && isPresent(initializer) {
+            differences := compareTypes(typeOf(initializer.value), declared, Comparison::assignable)
+            when isPresent(differences[0]) { reportDifference(differences[0], initializer.value) }
+        }
+    }
+}

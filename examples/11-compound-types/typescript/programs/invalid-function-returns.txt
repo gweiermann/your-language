@@ -1,0 +1,2 @@
+function invalid(value: number): string { return value; }
+const invalidArrow = (value: string): number => value;

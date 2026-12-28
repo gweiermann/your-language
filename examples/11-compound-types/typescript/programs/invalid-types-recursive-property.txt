@@ -1,0 +1,2 @@
+interface Node { value: number; next?: Node; }
+let node: Node = { value: 1, next: { value: "wrong" } };

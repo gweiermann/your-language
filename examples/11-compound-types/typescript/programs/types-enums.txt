@@ -1,0 +1,9 @@
+enum Direction { Up, Down, Left = 9, Right, Last = -1, Zero }
+enum Status { Idle = "idle", Ready = "ready" }
+let direction: Direction = Direction.Right;
+let up: Direction.Up = Direction.Up;
+let right: Direction.Right = 10;
+let zero: Direction.Zero = 0;
+let status: Status = Status.Ready;
+let label: string = Status.Idle;
+let count: number = Direction.Right;

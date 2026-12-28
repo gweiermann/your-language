@@ -1,0 +1,5 @@
+type Message = { kind: "text"; value: string; } | { kind: "count"; value: number; };
+function display(message: Message): number {
+    if (message.kind === "text") { return message.value; }
+    return 0;
+}

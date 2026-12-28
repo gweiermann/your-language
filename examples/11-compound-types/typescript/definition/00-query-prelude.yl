@@ -1,0 +1,15 @@
+// Keep this module first in the authored module order. Validating this unused,
+// pure operation prepares the shared query functions at a shallow compiler stack
+// depth before grammar helpers refer to them. Target programs never invoke it.
+// This resource workaround uses ordinary YL; the compiler remains unchanged.
+import { numberType, typeOf, compareTypes, Comparison, instantiateType, genericType, propertyType, keyofType, readonlyType } from "./typing"
+export operation prepareTypeQueries() {
+ primitive := numberType()
+ compared := compareTypes(primitive,primitive,Comparison::assignable)
+ property := propertyType(primitive,"value")
+ keys := keyofType(primitive)
+ readonly := readonlyType(primitive)
+ instantiated := instantiateType(genericType([],primitive),[])
+ observed := typeOf(absent)
+ return primitive
+}

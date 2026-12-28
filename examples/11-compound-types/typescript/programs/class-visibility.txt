@@ -1,0 +1,11 @@
+class Secret {
+    private value: string = "secret";
+    reveal(): string { return this.value; }
+}
+class ProtectedBase { protected value: number = 1; }
+class ProtectedDerived extends ProtectedBase {
+    read(): number { return this.value; }
+}
+const secret: Secret = new Secret();
+const revealed: string = secret.reveal();
+const protectedDerived: ProtectedBase = new ProtectedDerived();

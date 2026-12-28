@@ -1,0 +1,11 @@
+type TextOnly = Exclude<string | number, number>;
+type NumberOnly = Extract<string | number, number>;
+type PresentText = NonNullable<string | null | undefined>;
+type TextArray = Array<string>;
+type ReadonlyNumbers = ReadonlyArray<number>;
+type ConcreteConditional = number extends number ? string : boolean;
+let textOnly: TextOnly = "yes";
+let numberOnly: NumberOnly = 3;
+let presentText: PresentText = "yes";
+let texts: TextArray = ["one", "two"];
+let condition: ConcreteConditional = "yes";

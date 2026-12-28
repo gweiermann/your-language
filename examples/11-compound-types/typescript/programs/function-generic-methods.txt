@@ -1,0 +1,7 @@
+function genericIdentity<T>(value: T): T { return value; }
+const numericIdentity: (value: number) => number = genericIdentity;
+const genericObject = { identity<T>(value: T): T { return value; } };
+const genericText: string = genericObject.identity("text");
+class GenericIdentity { value<T>(input: T): T { return input; } }
+const genericInstance = new GenericIdentity();
+const genericNumber: number = genericInstance.value(1);

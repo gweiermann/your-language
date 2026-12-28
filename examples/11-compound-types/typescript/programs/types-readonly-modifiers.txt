@@ -1,0 +1,7 @@
+type ArrayType = readonly number[];
+type TupleType = readonly [number, string];
+type UnionElements = readonly (number | string)[];
+type UtilityType = Readonly<number[]>;
+let array: ArrayType = [1, 2];
+let tuple: TupleType = [1, "one"];
+let first: number = array[0];

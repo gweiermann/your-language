@@ -1,0 +1,493 @@
+import { error } from "core/diagnostics"
+import { choose, equal, isPresent, lookup, map, text, zip, get, contribute, every, filter, find, flatten, length, tail, children, first, concat } from "core/query"
+import { connectReference, referenceOf, referenceIdentity, reassignableSymbol } from "std/references"
+import { separatedBy, Trailing } from "std/parser"
+import { Name, IdentifierName, keyword, StringText } from "./lexical"
+import { notAhead } from "core/parser"
+import { inheritType, checkUniqueFields, TypeExpression, PropertyName, propertyNameOf, propertyKeyTypeOf, propertyNumericOf } from "./types"
+import { CallExpression, ArrowFunction, FunctionExpression, NewExpression, ObjectMethod, AwaitExpression, inheritFunctionMetadata, inheritSuperMetadata } from "./functions"
+import { ThisExpression, SuperExpression, isConstructorWrite, checkClassAccess, classWriteReference, checkClassRead } from "./classes"
+import { observedType, recordWrite, assignedFlowType, guard, localState, stateAt, flowChange, initializedAt, writeOnlyAt, writeOnly, assignmentReference } from "./flow"
+import { GuardKind, typeofReference, propertyReference, narrowState, truthyType, falsyType } from "./narrowing"
+import { Type, Comparison, annotateWithType, typeOf, restrictWritesTo, writeTypeOf, numberType, stringType, booleanType, bigintType, nullType, undefinedType, anyType, unknownType, neverType, literalType, tupleType, listType, structType, freshStructType, unionType, widenType, compareTypes, isAssignableTo, reportDifference, describeType, indexedAccessType, propertyType, propertyReadonly, nonNullableType, readonlyType, fieldType, parameterValue } from "./typing"
+
+export symbol writable
+symbol mutationRoot
+symbol spreadField
+symbol constantExpression
+
+node Number = value: /(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)/ {
+    ide { highlightAs "number" }
+    semantics { annotateWithType(self, literalType(numberType(), text(value)))
+        contribute((self, constantExpression), true) }
+}
+
+node BigInt = value: /(?:0[xX][0-9a-fA-F]+|[0-9]+)n/ {
+    ide { highlightAs "number" }
+    semantics { annotateWithType(self, literalType(bigintType(), text(value)))
+        contribute((self, constantExpression), true) }
+}
+
+node String = value: StringText {
+    ide { highlightAs "string" }
+    semantics { annotateWithType(self, literalType(stringType(), text(value)))
+        contribute((self, constantExpression), true) }
+}
+
+node Boolean = value: (keyword("true") | keyword("false")) {
+    ide { highlightAs "keyword" }
+    semantics { annotateWithType(self, literalType(booleanType(), text(value)))
+        contribute((self, constantExpression), true) }
+}
+
+node Null = keyword("null") {
+    semantics { annotateWithType(self, nullType())
+        contribute((self, constantExpression), true) }
+}
+
+node Undefined = keyword("undefined") {
+    semantics { annotateWithType(self, undefinedType()) }
+}
+
+node Reference = name: Name {
+    semantics {
+        ref := connectReference(self, name)
+        annotateWithType(self, observedType(self, ref))
+        restrictWritesTo(self, writeTypeOf(ref))
+        contribute((self, writable), get((ref, reassignableSymbol)))
+        inheritFunctionMetadata(self, ref)
+        contribute((self, guard), (ref, GuardKind::truthy, absent, false))
+        when !writeOnlyAt(self) && !initializedAt(self, ref) { error("Variable '${name}' is used before being assigned", name) }
+    }
+}
+
+node Grouped = "(" value: Expression ")" {
+    semantics {
+        annotateWithType(self, typeOf(value))
+        restrictWritesTo(self, writeTypeOf(value))
+        contribute((self, writable), get((value, writable)))
+        contribute((self, referenceIdentity), referenceOf(value))
+        contribute((self, assignmentReference), get((value, assignmentReference)))
+        contribute((self, mutationRoot), get((value, mutationRoot)))
+        contribute((self, guard), get((value, guard)))
+        contribute((self, typeofReference), get((value, typeofReference)))
+        contribute((self, propertyReference), get((value, propertyReference)))
+        inheritFunctionMetadata(self, value)
+        contribute((self, constantExpression), get((value, constantExpression)))
+    }
+}
+
+node Array = "[" items: Expression* |> separatedBy(",", trailing=Trailing::optional) "]" {
+    semantics { annotateWithType(self, tupleType(map(items, item => typeOf(item))))
+        contribute((self, constantExpression), true) }
+}
+
+node ExplicitField = name: PropertyName ":" value: Expression {
+    semantics { annotateWithType(self, structType([(propertyNameOf(name), typeOf(value), false, false, propertyKeyTypeOf(name), propertyNumericOf(name))])) }
+}
+
+node ShorthandField = name: Name {
+    semantics {
+        ref := connectReference(self, name)
+        annotateWithType(self, structType([(text(name), observedType(self, ref))]))
+        when !initializedAt(self, ref) { error("Variable '${name}' is used before being assigned", name) }
+    }
+}
+
+node SpreadField = "..." value: Expression {
+    semantics {
+        contribute((self, spreadField), true)
+        when equal(typeOf(value)[0], Type::struct) || equal(typeOf(value)[0], Type::any) { annotateWithType(self, typeOf(value)) }
+        else { error("Spread operands must be object types", value) }
+    }
+}
+
+node ObjectField {
+    node ObjectMethod
+    node ExplicitField
+    node SpreadField
+    node ShorthandField
+    semantics { inheritType(self)
+        contribute((self, spreadField), get((first(children(self)), spreadField))) }
+}
+
+operation mergeFields(fields, result = []) {
+    return choose(isPresent(fields[0]), mergeFields(tail(fields), flatten([filter(result, field => !equal(field[0], fields[0][0])), [fields[0]]])), result)
+}
+
+node Object = "{" fields: ObjectField* |> separatedBy(",", trailing=Trailing::optional) "}" {
+    semantics {
+        names := flatten(map(fields, field => choose(equal(get((field, spreadField)), true), [], map(typeOf(field)[1], item => item[0]))))
+        duplicate := find(names, name => choose(isPresent(filter(names, other => equal(other, name))[1]), name, absent))
+        when isPresent(duplicate) { error("Duplicate object property '${duplicate}'", self) }
+        combined := mergeFields(flatten(map(fields, field => typeOf(field)[1])))
+        annotateWithType(self, choose(isPresent(filter(fields, field => equal(typeOf(field)[0], Type::any))[0]), anyType(), freshStructType(combined, names)))
+        contribute((self, constantExpression), true)
+    }
+}
+
+operation members(value) {
+    return choose(equal(value[0], Type::union), value[1], [value])
+}
+
+node Member = base: Expression "." name: IdentifierName {
+    semantics {
+        contribute((self, mutationRoot), referenceOf(base))
+        when isPresent(referenceOf(base)) { contribute((self, propertyReference), (referenceOf(base), text(name))) }
+        selected := propertyType(typeOf(base), text(name))
+        when isPresent(selected) {
+            checkClassAccess(self, typeOf(base), text(name))
+            checkClassRead(self, base, text(name))
+            contribute((self, assignmentReference), classWriteReference(base, text(name)))
+            annotateWithType(self, selected)
+            restrictWritesTo(self, propertyType(writeTypeOf(base), text(name)))
+            contribute((self, writable), !propertyReadonly(writeTypeOf(base), text(name)) || isConstructorWrite(self, base, text(name)))
+        }
+        else { error("Property '${name}' does not exist on ${describeType(typeOf(base))}", name) }
+    }
+}
+
+operation optionalResult(base, result) {
+    return choose(isAssignableTo(nullType(), base) || isAssignableTo(undefinedType(), base), unionType([result, undefinedType()]), result)
+}
+
+node OptionalMember = base: Expression "?." name: IdentifierName {
+    semantics {
+        selected := propertyType(nonNullableType(typeOf(base)), text(name))
+        when isPresent(selected) {
+            checkClassAccess(self, nonNullableType(typeOf(base)), text(name))
+            annotateWithType(self, optionalResult(typeOf(base), selected))
+        }
+        else { error("Property '${name}' does not exist on this type", name) }
+    }
+}
+
+node NonNull = value: Expression "!" notAhead("=") {
+    semantics {
+        annotateWithType(self, nonNullableType(typeOf(value)))
+        restrictWritesTo(self, nonNullableType(writeTypeOf(value)))
+        contribute((self, writable), get((value, writable)))
+        contribute((self, referenceIdentity), referenceOf(value))
+        contribute((self, assignmentReference), get((value, assignmentReference)))
+        contribute((self, mutationRoot), get((value, mutationRoot)))
+        inheritFunctionMetadata(self, value)
+    }
+}
+
+node Index = base: Expression "[" index: Expression "]" {
+    semantics {
+        contribute((self, mutationRoot), referenceOf(base))
+        when isPresent(referenceOf(base)) && equal(typeOf(index)[0], Type::literal) { contribute((self, propertyReference), (referenceOf(base), typeOf(index)[1][1])) }
+        selected := indexedAccessType(typeOf(base), typeOf(index))
+        when isPresent(selected) {
+            key := choose(equal(typeOf(index)[0], Type::literal), typeOf(index)[1][1], text(index))
+            when !equal(typeOf(index)[0], Type::literal) { checkClassAccess(self, typeOf(base), key) }
+            checkClassRead(self, base, key)
+            contribute((self, assignmentReference), classWriteReference(base, key))
+            annotateWithType(self, selected)
+            restrictWritesTo(self, indexedAccessType(writeTypeOf(base), typeOf(index)))
+            contribute((self, writable), !propertyReadonly(writeTypeOf(base), key) || isConstructorWrite(self, base, key))
+        }
+        else { error("This type cannot be indexed with ${describeType(typeOf(index))}", index) }
+    }
+}
+
+node OptionalIndex = base: Expression "?." "[" index: Expression "]" {
+    semantics {
+        selected := indexedAccessType(nonNullableType(typeOf(base)), typeOf(index))
+        when isPresent(selected) { annotateWithType(self, optionalResult(typeOf(base), selected)) }
+        else { error("This type cannot be indexed with this key", index) }
+    }
+}
+
+operation operatorType(value) {
+    return choose(equal(value[0], Type::enumMember), value[1][1], widenType(value))
+}
+
+operation numeric(value) {
+    return equal(operatorType(value)[0], Type::number) || equal(value[0], Type::any) || equal(value[0], Type::never)
+}
+
+operation stringLike(value) {
+    return equal(operatorType(value)[0], Type::string)
+}
+
+operation arithmeticResult(left, right) {
+    return choose(equal(left[0], Type::any) || equal(right[0], Type::any), anyType(), choose(numeric(left) && numeric(right), numberType(), choose(equal(operatorType(left)[0], Type::bigint) && equal(operatorType(right)[0], Type::bigint), bigintType(), absent)))
+}
+
+operation updatedType(value) {
+    return choose(numeric(value), numberType(), choose(equal(operatorType(value)[0], Type::bigint), bigintType(), absent))
+}
+
+operation update(target, operand) {
+    when !equal(get((operand, writable)), true) { error("Update target is not writable", operand) }
+    results := map(members(typeOf(operand)), item => updatedType(item))
+    when every(results, item => isPresent(item)) {
+        result := unionType(results)
+        annotateWithType(target, result)
+        recordWrite(target, choose(isPresent(referenceOf(operand)), referenceOf(operand), get((operand, assignmentReference))), result, get((operand, mutationRoot)))
+    }
+    else { error("Update operand must be a number or bigint", operand) }
+}
+
+node PrefixUpdate = operator: ("++" | "--") value: Expression {
+    semantics { update(self, value) }
+}
+
+node PostfixUpdate = value: Expression operator: ("++" | "--") {
+    semantics { update(self, value) }
+}
+
+operation checkNumeric(target, left, right) {
+    when every(members(typeOf(left)), item => numeric(item)) && every(members(typeOf(right)), item => numeric(item)) {
+        annotateWithType(target, choose(equal(typeOf(left)[0], Type::any) || equal(typeOf(right)[0], Type::any), anyType(), numberType()))
+    }
+    else {
+        when every(members(typeOf(left)), item => equal(widenType(item)[0], Type::bigint)) && every(members(typeOf(right)), item => equal(widenType(item)[0], Type::bigint)) {
+            annotateWithType(target, bigintType())
+        }
+        else { error("Arithmetic operands must both be numbers or both be bigints", target) }
+    }
+}
+
+operation additionResult(left, right) {
+    return match (left[0], right[0]) {
+    Type::any, _ | _, Type::any => anyType(),
+    Type::unknown, _ | _, Type::unknown => absent,
+    _ => choose(stringLike(left) || stringLike(right), stringType(), choose(numeric(left) && numeric(right), numberType(), choose(equal(widenType(left)[0], Type::bigint) && equal(widenType(right)[0], Type::bigint), bigintType(), absent)))
+}
+}
+
+node Addition = left: Expression "+" right: Expression {
+    semantics {
+        results := flatten(map(members(typeOf(left)), a => map(members(typeOf(right)), b => additionResult(a, b))))
+        when every(results, item => isPresent(item)) { annotateWithType(self, unionType(results)) }
+        else { error("These operands cannot be added", self) }
+    }
+}
+
+node Arithmetic = left: Expression "-" right: Expression {
+    semantics { checkNumeric(self, left, right) }
+}
+
+node Multiplicative = left: Expression operator: ("*" | "/" | "%") right: Expression {
+    semantics { checkNumeric(self, left, right) }
+}
+
+node Exponent = left: Expression "**" right: Expression {
+    semantics { checkNumeric(self, left, right) }
+}
+
+node Bitwise = left: Expression operator: ("<<" | ">>>" | ">>" | "&" | "|" | "^") right: Expression {
+    semantics {
+        checkNumeric(self, left, right)
+        when equal(text(operator), ">>>") && every(members(typeOf(left)), item => equal(operatorType(item)[0], Type::bigint)) && every(members(typeOf(right)), item => equal(operatorType(item)[0], Type::bigint)) {
+            error("BigInt does not support unsigned right shift", self)
+        }
+    }
+}
+
+node Relational = left: Expression operator: ("===" | "!==" | "==" | "!=" | "<=" | ">=" | "<" | ">") right: Expression {
+    semantics {
+        annotateWithType(self, booleanType())
+        when equal(text(operator), "===") || equal(text(operator), "!==") || equal(text(operator), "==") || equal(text(operator), "!=") {
+            negative := equal(text(operator), "!==") || equal(text(operator), "!=")
+            when isPresent(get((left, typeofReference))) {
+                contribute((self, guard), (get((left, typeofReference)), GuardKind::typeOf, typeOf(right)[1][1], negative))
+            }
+            else {
+                when isPresent(get((right, typeofReference))) {
+                    contribute((self, guard), (get((right, typeofReference)), GuardKind::typeOf, typeOf(left)[1][1], negative))
+                }
+                else {
+                    property := choose(isPresent(get((left, propertyReference))), get((left, propertyReference)), get((right, propertyReference)))
+                    when isPresent(property) {
+                        expected := choose(isPresent(get((left, propertyReference))), typeOf(right), typeOf(left))
+                        contribute((self, guard), (property[0], GuardKind::propertyEquality, (property[1], expected), negative))
+                    }
+                    else {
+                        ref := choose(isPresent(referenceOf(left)), referenceOf(left), referenceOf(right))
+                        expected := choose(isPresent(referenceOf(left)), typeOf(right), typeOf(left))
+                        contribute((self, guard), (ref, GuardKind::equality, expected, negative))
+                    }
+                }
+            }
+        }
+    }
+}
+
+node Logical = left: Expression operator: ("&&" | "||" | "??") right: Expression {
+    semantics {
+        when equal(text(operator), "??") {
+            annotateWithType(self, unionType([nonNullableType(typeOf(left)), typeOf(right)]))
+        }
+        else {
+            conjunction := equal(text(operator), "&&")
+            contribute((right, localState), narrowState(stateAt(self), get((left, guard)), conjunction))
+            annotateWithType(self, unionType([choose(conjunction, falsyType(typeOf(left)), truthyType(typeOf(left))), typeOf(right)]))
+            contribute((self, guard), (absent, choose(conjunction, GuardKind::and, GuardKind::or), [get((left, guard)), get((right, guard))], false))
+        }
+    }
+}
+
+node Conditional = condition: Expression "?" yes: Expression ":" no: Expression {
+    semantics {
+        contribute((yes, localState), narrowState(stateAt(self), get((condition, guard)), true))
+        contribute((no, localState), narrowState(stateAt(self), get((condition, guard)), false))
+        annotateWithType(self, unionType([typeOf(yes), typeOf(no)]))
+    }
+}
+
+node Not = "!" value: Expression {
+    semantics {
+        annotateWithType(self, booleanType())
+        childGuard := get((value, guard))
+        contribute((self, guard), (childGuard[0], childGuard[1], childGuard[2], !childGuard[3]))
+    }
+}
+
+node Negate = operator: ("-" | "+" | "~") value: Expression {
+    semantics {
+        contribute((self, constantExpression), get((value, constantExpression)))
+        when every(members(typeOf(value)), item => numeric(item)) {
+            result := choose(equal(typeOf(value)[0], Type::literal) && !equal(text(operator), "~"), literalType(numberType(), choose(equal(text(operator), "-"), concat(["-", typeOf(value)[1][1]]), typeOf(value)[1][1])), numberType())
+            annotateWithType(self, result)
+        }
+        else {
+            when !equal(text(operator), "+") && every(members(typeOf(value)), item => equal(widenType(item)[0], Type::bigint)) { annotateWithType(self, bigintType()) }
+            else { error("Unary operand must be a number", value) }
+        }
+    }
+}
+
+node TypeOf = keyword("typeof") value: Expression {
+    semantics {
+        annotateWithType(self, stringType())
+        contribute((self, typeofReference), referenceOf(value))
+    }
+}
+
+node Void = keyword("void") value: Expression {
+    semantics { annotateWithType(self, undefinedType()) }
+}
+
+node Assertion = value: Expression keyword("as") expected: TypeExpression {
+    semantics {
+        when isAssignableTo(widenType(typeOf(value)), typeOf(expected)) || isAssignableTo(typeOf(expected), widenType(typeOf(value))) {
+            annotateWithType(self, typeOf(expected))
+        }
+        else { error("Type assertion has insufficient overlap", value) }
+    }
+}
+
+operation constantType(value) {
+    return match (value[0]) {
+    Type::tuple => readonlyType(tupleType(map(value[1], item => constantType(parameterValue(item))))),
+    Type::struct => freshStructType(map(value[1], field => fieldType(field[0], constantType(field[1]), equal(field[2], true), true)), value[3]),
+    _ => value
+}
+}
+
+node ConstAssertion = value: Expression keyword("as") keyword("const") {
+    semantics {
+        when equal(get((value, constantExpression)), true) { annotateWithType(self, constantType(typeOf(value))) }
+        else { error("A const assertion requires a literal expression", value) }
+    }
+}
+
+node Satisfies = value: Expression keyword("satisfies") expected: TypeExpression {
+    semantics {
+        annotateWithType(self, typeOf(value))
+        differences := compareTypes(typeOf(value), typeOf(expected), Comparison::assignable)
+        when isPresent(differences[0]) { reportDifference(differences[0], value) }
+    }
+}
+
+export node Expression {
+    node ArrowFunction
+    node FunctionExpression
+    node NewExpression
+    node ThisExpression
+    node SuperExpression
+    node CallExpression
+    node OptionalMember
+    node OptionalIndex
+    node Member
+    node Index
+    node NonNull
+    node PostfixUpdate
+    node ConstAssertion
+    node Assertion
+    node Satisfies
+    node Conditional
+    node Logical
+    node Relational
+    node Addition
+    node Arithmetic
+    node Multiplicative
+    node Exponent
+    node Bitwise
+    node Not
+    node PrefixUpdate
+    node Negate
+    node TypeOf
+    node Void
+    node AwaitExpression
+    node Grouped
+    node Array
+    node Object
+    node Boolean
+    node Null
+    node Undefined
+    node BigInt
+    node Number
+    node String
+    node Reference
+    precedence {
+        CallExpression, Member, Index, OptionalMember, OptionalIndex, NonNull, PostfixUpdate > Not, Negate, TypeOf, Void, AwaitExpression, PrefixUpdate > Exponent > Multiplicative > Arithmetic, Addition > Relational > Bitwise > Logical > Conditional > ConstAssertion, Assertion, Satisfies
+    }
+    semantics {
+        inheritType(self)
+        contribute((self, writable), get((first(children(self)), writable)))
+        contribute((self, referenceIdentity), referenceOf(first(children(self))))
+        contribute((self, assignmentReference), get((first(children(self)), assignmentReference)))
+        contribute((self, mutationRoot), get((first(children(self)), mutationRoot)))
+        contribute((self, guard), get((first(children(self)), guard)))
+        contribute((self, typeofReference), get((first(children(self)), typeofReference)))
+        contribute((self, propertyReference), get((first(children(self)), propertyReference)))
+        inheritFunctionMetadata(self, first(children(self)))
+        inheritSuperMetadata(self, first(children(self)))
+        contribute((self, constantExpression), get((first(children(self)), constantExpression)))
+        contribute((self, flowChange), get((first(children(self)), flowChange)))
+    }
+}
+
+export node Assignment = target: Expression "=" value: Expression ";" {
+    semantics {
+        contribute((target, writeOnly), true)
+        when !equal(get((target, writable)), true) { error("Assignment target is not writable", target) }
+        differences := compareTypes(typeOf(value), writeTypeOf(target), Comparison::assignable)
+        when isPresent(differences[0]) { reportDifference(differences[0], value) }
+        recordWrite(self, choose(isPresent(referenceOf(target)), referenceOf(target), get((target, assignmentReference))), assignedFlowType(typeOf(value), writeTypeOf(target)), get((target, mutationRoot)))
+    }
+}
+
+export node CompoundAssignment = target: Expression operator: ("+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "<<=" | ">>=" | ">>>=" | "&=" | "|=" | "^=") value: Expression ";" {
+    semantics {
+        when !equal(get((target, writable)), true) { error("Assignment target is not writable", target) }
+        results := flatten(map(members(typeOf(target)), a => map(members(typeOf(value)), b => choose(equal(text(operator), "+="), additionResult(a, b), arithmeticResult(a, b)))))
+        when every(results, item => isPresent(item)) {
+            actual := unionType(results)
+            when equal(text(operator), ">>>=") && equal(actual[0], Type::bigint) { error("BigInt does not support unsigned right shift", self) }
+            differences := compareTypes(actual, writeTypeOf(target), Comparison::assignable)
+            when isPresent(differences[0]) { reportDifference(differences[0], value) }
+            recordWrite(self, choose(isPresent(referenceOf(target)), referenceOf(target), get((target, assignmentReference))), assignedFlowType(actual, writeTypeOf(target)), get((target, mutationRoot)))
+        }
+        else { error("Invalid operands for compound assignment", self) }
+    }
+}
+
+export node ExpressionStatement = value: Expression ";" {
+    semantics { contribute((self, flowChange), get((value, flowChange))) }
+}

@@ -1,0 +1,5 @@
+class LockedBox {
+    private readonly value: number = 1;
+}
+const box = new LockedBox();
+box["value"] = 2;

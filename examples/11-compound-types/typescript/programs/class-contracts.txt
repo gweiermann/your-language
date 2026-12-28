@@ -1,0 +1,9 @@
+interface Named { name: string; }
+class Person implements Named {
+    name: string;
+    constructor(name: string) { this.name = name; }
+    greet(prefix: string): string { return prefix + this.name; }
+}
+const person: Person = new Person("Ada");
+const name: string = person.name;
+const greeting: string = person.greet("Hello ");

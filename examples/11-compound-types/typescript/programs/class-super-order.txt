@@ -1,0 +1,33 @@
+class SuperBase { value: number = 1; read(): number { return this.value; } }
+class DirectDerived extends SuperBase {
+    constructor() { super(); const value: number = this.value; }
+}
+class ConditionalDerived extends SuperBase {
+    constructor(flag: boolean) { if (flag) { super(); } else { super(); } }
+}
+class ReturnDerived extends SuperBase {
+    constructor(flag: boolean) { if (flag) { super(); return; } else { super(); } }
+}
+class ThrowDerived extends SuperBase {
+    constructor(flag: boolean) { if (flag) { super(); } else { throw 1; } }
+}
+class ObjectBase { value: number = 1; }
+class ObjectReturnDerived extends ObjectBase {
+    constructor(flag: boolean) { if (flag) { super(); } else { return { value: 2 }; } }
+}
+class FinalObjectReturnDerived extends ObjectBase {
+    constructor(flag: boolean) { if (flag) { super(); } return { value: 2 }; }
+}
+class InitializerDerived extends SuperBase {
+    constructor() { const base = super /* initialize */ (); const value: number = this.value; }
+}
+class MethodDerived extends SuperBase {
+    constructor() { super(); const value: number = super.read(); const indexed: number = super["read"](); }
+}
+class DeferredDerived extends SuperBase {
+    constructor() { const current = () => this; super(); }
+}
+class PlainBase {
+    value: number;
+    constructor() { this.value = 1; }
+}

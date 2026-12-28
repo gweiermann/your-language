@@ -1,0 +1,2 @@
+type Status = "idle" | "ready";
+let status: Status = "missing";

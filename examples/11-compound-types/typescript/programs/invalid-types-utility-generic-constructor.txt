@@ -1,0 +1,1 @@
+type Invalid = ReturnType<new <T>(value: T) => { value: T; }>;

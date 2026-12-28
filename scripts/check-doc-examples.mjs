@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 
 const cargo = process.platform === 'win32' ? 'cargo.exe' : 'cargo'
 
@@ -15,7 +16,11 @@ function run(args, success = true) {
 mkdirSync('target/docs-examples', { recursive: true })
 // The catalog is discovered from the same yl.json files used by CLI and editor.
 const projects = JSON.parse(run(['project', 'list', 'examples', '--json']).stdout)
-if (projects.length !== 14) throw new Error('Expected all 14 numbered example projects')
+const numbered = projects.filter(project => resolve(dirname(dirname(project.config))) === resolve('examples'))
+if (numbered.length !== 14) throw new Error('Expected all 14 numbered example projects')
+if (!projects.some(project => project.config.replaceAll('\\', '/').endsWith('/11-compound-types/typescript/yl.json'))) {
+  throw new Error('Expected the nested TypeScript capstone project')
+}
 for (const project of projects) {
   const checked = JSON.parse(run(['project', 'check', project.config, '--json']).stdout)
   if (!checked.success || !checked.sources.length) throw new Error(`Project failed: ${project.config}`)

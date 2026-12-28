@@ -1,0 +1,29 @@
+import { error } from "core/diagnostics"
+import { choose, equal, isPresent, text } from "core/query"
+import { declareName } from "std/references"
+import { Name, keyword } from "./lexical"
+import { Annotation } from "./types"
+import { OverloadContents, annotateGenericCallable, genericCallableType } from "./functions"
+import { annotateWithType, typeOf, restrictWritesTo } from "./typing"
+
+export node AmbientVariableDeclaration = keyword("declare") kind: (keyword("let") | keyword("const") | keyword("var")) name: Name annotation: Annotation ";" {
+    semantics {
+        group Register {
+            declareName(self, name, reassignable = !equal(text(kind), "const"))
+            annotateWithType(self, typeOf(annotation))
+            restrictWritesTo(self, typeOf(annotation))
+        }
+    }
+}
+
+export node AmbientFunctionDeclaration = keyword("declare") keyword("function") name: Name signature: OverloadContents ";" {
+    semantics {
+        group Register {
+            declareName(self, name, reassignable=false)
+            parameters := choose(isPresent(signature.generics), signature.generics.items, [])
+            annotateWithType(self, genericCallableType(parameters, typeOf(signature)))
+            annotateGenericCallable(self, parameters, typeOf(signature))
+            when !isPresent(signature.annotation) { error("An ambient function requires a return type annotation", [(name, absent)]) }
+        }
+    }
+}

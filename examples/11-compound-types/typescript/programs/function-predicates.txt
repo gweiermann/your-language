@@ -1,0 +1,6 @@
+function isString(value: unknown): value is string { return typeof value === "string"; }
+function inspect(value: string | number): string {
+    if (isString(value)) { const text: string = value; return text; }
+    else { const numeric: number = value; return "number"; }
+}
+const result: string = inspect(1);

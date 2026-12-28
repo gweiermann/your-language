@@ -1,0 +1,15 @@
+interface Person { name: string; age?: number; }
+type Keys = keyof Person;
+type Name = Person["name"];
+type MaybePerson = Partial<Person>;
+type CompletePerson = Required<Person>;
+type ImmutablePerson = Readonly<Person>;
+type JustName = Pick<Person, "name">;
+type WithoutAge = Omit<Person, "age">;
+let key: Keys = "name";
+let name: Name = "Ada";
+let maybe: MaybePerson = {};
+let complete: CompletePerson = { name: "Ada", age: 35 };
+let immutable: ImmutablePerson = { name: "Ada" };
+let justName: JustName = { name: "Ada" };
+let withoutAge: WithoutAge = { name: "Ada" };

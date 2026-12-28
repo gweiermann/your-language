@@ -1,0 +1,2 @@
+let value: bigint = 8n;
+value >>>= 1n;

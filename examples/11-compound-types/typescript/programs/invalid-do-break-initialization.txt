@@ -1,0 +1,8 @@
+function read(flag: boolean): number {
+    let value: number;
+    do {
+        if (flag) { break; }
+        value = 1;
+    } while (false);
+    return value;
+}

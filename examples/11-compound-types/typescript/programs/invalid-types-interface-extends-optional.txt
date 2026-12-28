@@ -1,0 +1,2 @@
+interface Base { value: number; }
+interface Invalid extends Base { value?: number; }

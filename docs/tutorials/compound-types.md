@@ -1,5 +1,8 @@
 # Compound types
 
+Continue with the [TypeScript capstone](./typescript-parity) for a larger authored
+checking policy, strict differential tests, and an explicit record of parity gaps.
+
 The [compound-types example](https://github.com/gweiermann/your-language/tree/main/examples/11-compound-types)
 defines structural typing entirely in YL. It separates type correctness from the
 optional source-origin tracking introduced in [diagnostic origins](/tutorials/diagnostic-origins).

@@ -1,0 +1,12 @@
+class ParameterBase {
+    constructor(public readonly value: number) { }
+    read(): number { return this.value; }
+}
+class ParameterDerived extends ParameterBase {
+    constructor(value: number) { super(value); }
+    read(): number { return super.read(); }
+}
+class ParameterInherited extends ParameterBase { }
+const parameterDerived = new ParameterDerived(1);
+const parameterInherited = new ParameterInherited(2);
+const parameterValue: number = parameterInherited.value;

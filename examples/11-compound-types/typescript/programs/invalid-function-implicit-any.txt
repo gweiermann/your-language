@@ -1,0 +1,2 @@
+const untypedArrow = value => value;
+function untypedFunction(value) { return value; }

@@ -1,0 +1,8 @@
+class PrivateOne { private value: number = 1; }
+class PrivateTwo { private value: number = 1; }
+const privateOne = new PrivateOne();
+privateOne.value;
+const incompatiblePrivate: PrivateOne = new PrivateTwo();
+class ProtectedValue { protected value: number = 1; }
+const protectedValue = new ProtectedValue();
+protectedValue.value;

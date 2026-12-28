@@ -1,0 +1,1 @@
+type Invalid = Omit<{ a: number; }, object>;

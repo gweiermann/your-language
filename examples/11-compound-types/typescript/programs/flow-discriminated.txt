@@ -1,0 +1,16 @@
+type Message = { kind: "text"; value: string; } | { kind: "count"; value: number; };
+function display(message: Message): string {
+    if (message.kind === "text") {
+        let value: string = message.value;
+        return value;
+    } else {
+        let value: number = message.value;
+        return "count: " + value;
+    }
+}
+function count(message: Message): number {
+    if (message["kind"] !== "count") { return 0; }
+    return message.value;
+}
+let text: string = display({ kind: "text", value: "hello" });
+let amount: number = count({ kind: "count", value: 2 });

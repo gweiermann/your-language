@@ -1,0 +1,11 @@
+const value = 1;
+const original = { value, label: "first" };
+const combined = { ...original, label: "second", extra: true };
+let label: string = combined.label;
+let score: number = combined.value;
+const record = { "quoted": 1, add(value: number): number { return value + 1; } };
+let computed: number = record.add(record.quoted);
+const literal = { kind: "ok", pair: [1, "two"] } as const;
+let kind: "ok" = literal.kind;
+let fixed: readonly [1, "two"] = literal.pair;
+let assertion: "other" = "first" as "other";

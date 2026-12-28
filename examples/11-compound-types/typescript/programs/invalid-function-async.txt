@@ -1,0 +1,2 @@
+async function invalid(): Promise<string> { return 1; }
+async function invalidAnnotation(): number { return 1; }

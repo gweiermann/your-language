@@ -1,0 +1,1 @@
+type Invalid = InstanceType<<T>(value: T) => T>;

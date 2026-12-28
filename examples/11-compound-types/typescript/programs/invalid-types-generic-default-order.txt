@@ -1,0 +1,1 @@
+type Pair<A = number, B> = [A, B];

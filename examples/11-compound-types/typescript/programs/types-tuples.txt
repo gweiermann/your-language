@@ -1,0 +1,8 @@
+type Labeled = [name: string, age?: number];
+type Optional = [string, number?];
+type Variadic = [string, ...number[]];
+type Fixed = readonly [number, string];
+let labeled: Labeled = ["Ada"];
+let optional: Optional = ["Ada", 35];
+let variadic: Variadic = ["numbers", 1, 2, 3];
+let fixed: Fixed = [1, "one"];

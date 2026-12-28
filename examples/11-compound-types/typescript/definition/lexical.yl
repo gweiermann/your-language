@@ -1,0 +1,31 @@
+import { boundedBy } from "std/parser"
+import { notAhead } from "core/parser"
+
+// Keep this direct assertion compact. Non-ASCII non-whitespace text cannot form
+// a distinct unquoted TypeScript punctuation token beside a keyword.
+export pattern keyword(value) = value |> boundedBy(/[$_a-zA-Z0-9]|[^\x00-\x7f\s\u{FEFF}]/)
+
+pattern ReservedWord = keyword(/(?:break|case|catch|class|const|continue|debugger|default|delete|do|else|enum|export|extends|false|finally|for|function|if|import|in|instanceof|new|null|return|super|switch|this|throw|true|try|typeof|var|void|while|with|implements|interface|let|package|private|protected|public|static|yield)/)
+
+pipe quoted(delimiter) { rewrite value => delimiter value delimiter }
+
+// Preserve the contents as a capture, so single and double quotes have one value.
+export pattern StringText =
+    /(?:[^"\\\r\n]|\\.)*/ |> quoted("\"") |
+    /(?:[^'\\\r\n]|\\.)*/ |> quoted("'")
+
+export pattern NumericStringText =
+    /(?:0|[1-9][0-9]*)/ |> quoted("\"") |
+    /(?:0|[1-9][0-9]*)/ |> quoted("'")
+
+export node Name = notAhead(ReservedWord) value: /[$_\p{ID_Start}][$_\p{ID_Continue}\u{200C}\u{200D}]*/ {
+    ide { highlightAs "variable" }
+}
+
+export node IdentifierName = value: /[$_\p{ID_Start}][$_\p{ID_Continue}\u{200C}\u{200D}]*/ {
+    ide { highlightAs "variable" }
+}
+
+export trivia Whitespace = /[\t\n\v\f\r \u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]+/
+
+export trivia Comment = /\/\/[^\r\n\u{2028}\u{2029}]*|\/\*(?:[^*]|\*[^\/])*\*\//

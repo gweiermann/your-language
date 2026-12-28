@@ -1,0 +1,42 @@
+import { createLexicalScope } from "std/references"
+import { Whitespace, Comment } from "./lexical"
+import { InterfaceDeclaration, TypeAliasDeclaration, InterfaceContents, AliasContents } from "./declarations"
+import { FunctionDeclaration, FunctionBody } from "./functions"
+import { LetDeclaration } from "./binding"
+import { Assignment, CompoundAssignment, ExpressionStatement } from "./expression"
+import { Statement, ForStatement, WhileStatement, DoWhileStatement, IfStatement } from "./statements"
+import { ClassDeclaration } from "./classes"
+import { EnumDeclaration } from "./enums"
+import { AmbientVariableDeclaration, AmbientFunctionDeclaration } from "./ambient"
+import { markVarScope } from "./bindings-policy"
+import { registerSequence } from "./flow"
+
+node Program = statements: Statement* {
+    semantics {
+        boundary
+        createLexicalScope(self)
+        markVarScope(self)
+        registerSequence(self, statements)
+        precedence {
+            InterfaceDeclaration::semantics::Register > InterfaceContents
+            InterfaceDeclaration::semantics::Register > AliasContents
+            TypeAliasDeclaration::semantics::Register > InterfaceContents
+            TypeAliasDeclaration::semantics::Register > AliasContents
+            InterfaceContents > FunctionDeclaration::semantics::Register
+            AliasContents > FunctionDeclaration::semantics::Register
+            FunctionDeclaration::semantics::Register > LetDeclaration > FunctionBody > Assignment > ExpressionStatement
+            LetDeclaration > ForStatement
+            LetDeclaration > WhileStatement
+            LetDeclaration > DoWhileStatement
+            LetDeclaration > IfStatement
+            LetDeclaration > CompoundAssignment
+            ClassDeclaration::semantics::Register > FunctionDeclaration::semantics::Register
+            EnumDeclaration::semantics::Register > FunctionDeclaration::semantics::Register
+            AmbientVariableDeclaration::semantics::Register > LetDeclaration
+            AmbientFunctionDeclaration::semantics::Register > LetDeclaration
+        }
+    }
+}
+
+entry Program { trivia Whitespace, Comment }
+import { prepareTypeQueries } from "./00-query-prelude"

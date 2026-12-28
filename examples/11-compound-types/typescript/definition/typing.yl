@@ -1,0 +1,1085 @@
+import { contribute, get, facts, map, filter, find, flatten, unique, lookup, equal, every, isPresent, choose, tail, last, concat, zip, length, text } from "core/query"
+import { error } from "core/diagnostics"
+
+export enum Type {
+    number
+    string
+    boolean
+    tuple
+    list
+    union
+    struct
+    parameter
+    any
+    unknown
+    never
+    null
+    undefined
+    void
+    object
+    bigint
+    symbol
+    literal
+    intersection
+    function
+    deferred
+    record
+    promise
+    constructor
+    enumMember
+    genericFunction
+    named
+}
+
+enum Transform {
+    keyof
+    indexed
+    partial
+    required
+    readonly
+    pick
+    omit
+    exclude
+    extract
+    nonNullable
+    return
+    parameters
+    conditional
+    record
+    mapped
+    awaited
+    instance
+    constructorParameters
+    referenceConditional
+}
+
+export enum Comparison {
+    identical
+    assignable
+}
+
+export enum Difference {
+    incompatibleType
+    missingField
+    extraField
+    tupleLength
+    invariantList
+    unresolvedParameter
+    optionalField
+    functionArity
+    inaccessibleField
+}
+
+export operation numberType() {
+    return (Type::number, [])
+}
+
+export operation stringType() {
+    return (Type::string, [])
+}
+
+export operation booleanType() {
+    return (Type::boolean, [])
+}
+
+export operation unknownType() {
+    return (Type::unknown, [])
+}
+export operation anyType() {
+    return (Type::any, [])
+}
+export operation neverType() {
+    return (Type::never, [])
+}
+export operation nullType() {
+    return (Type::null, [])
+}
+export operation undefinedType() {
+    return (Type::undefined, [])
+}
+export operation voidType() {
+    return (Type::void, [])
+}
+export operation objectType() {
+    return (Type::object, [])
+}
+export operation bigintType() {
+    return (Type::bigint, [])
+}
+export operation symbolType() {
+    return (Type::symbol, [])
+}
+export operation literalType(base, value) {
+    return (Type::literal, (base, value))
+}
+export operation fieldType(name, value, optional = false, readonly = false, keyType = stringType(), numericIndex = false, visibility = "public", declaringClass = absent) {
+    return (name, value, optional, readonly, keyType, numericIndex, visibility, declaringClass)
+}
+export operation optionalField(name, value) {
+    return fieldType(name, value, true)
+}
+export operation readonlyField(name, value) {
+    return fieldType(name, value, false, true)
+}
+symbol elementMetadata
+export operation parameterSpec(value, optional = false, rest = false) {
+    return (value, optional, rest, elementMetadata)
+}
+export operation tupleElementSpec(value, optional = false, rest = false) {
+    return parameterSpec(value, optional, rest)
+}
+export operation parameterValue(value) {
+    return choose(equal(value[3], elementMetadata), value[0], value)
+}
+export operation parameterOptional(value) {
+    return equal(value[3], elementMetadata) && equal(value[1], true)
+}
+export operation parameterRest(value) {
+    return equal(value[3], elementMetadata) && equal(value[2], true)
+}
+export operation functionType(parameters, result) {
+    return (Type::function, (parameters, result))
+}
+export operation constructorType(parameters, result) {
+    return (Type::constructor, (parameters, result))
+}
+export operation promiseType(value) {
+    return (Type::promise, value)
+}
+export operation enumMemberType(identity, base, value) {
+    return (Type::enumMember, (identity, base, value))
+}
+export operation enumType(identity, members) {
+    return unionType(members)
+}
+export operation genericFunctionType(parameters, value) {
+    return (Type::genericFunction, (parameters, value))
+}
+export symbol namedDefinitions
+export operation namedType(identity, arguments = []) {
+    return (Type::named, (identity, arguments))
+}
+export operation defineNamedType(identity, parameters, body) {
+    contribute((identity, namedDefinitions), genericType(parameters, body))
+}
+export operation resolveNamedType(value, preceding = []) {
+    return match (value[0]) {
+    Type::named => choose(isPresent(filter(preceding, identity => equal(identity, value[1][0]))[0]), absent, resolveNamedDefinition(value, preceding)),
+    _ => value
+}
+}
+operation resolveNamedDefinition(value, preceding) {
+    definition := get((value[1][0], namedDefinitions))
+    return choose(isPresent(definition) && sameLength(definition[0], value[1][1]), resolveNamedType(substituteReferenceType(definition[1], zip(definition[0], value[1][1])), flatten([preceding, [value[1][0]]])), absent)
+}
+
+// Reference unfolding copies finite descriptors without normalizing utilities.
+// Keeping this traversal independent prevents an enormous recursive query group.
+operation substituteReferenceType(value, substitutions) {
+    return match (value[0]) {
+    Type::parameter => choose(isPresent(lookup(substitutions, value[1])), lookup(substitutions, value[1]), value),
+    Type::named => (Type::named, (value[1][0], map(value[1][1], argument => substituteReferenceType(argument, substitutions)))),
+    Type::tuple => (Type::tuple, map(value[1], element => substituteReferenceElement(element, substitutions)), equal(value[2], true)),
+    Type::list | Type::promise => (value[0], substituteReferenceType(value[1], substitutions), equal(value[2], true)),
+    Type::struct => (Type::struct, map(value[1], field => copyField(field, substituteReferenceType(field[1], substitutions), equal(field[2], true), equal(field[3], true)))),
+    Type::union | Type::intersection => (value[0], map(value[1], member => substituteReferenceType(member, substitutions))),
+    Type::function | Type::constructor => (value[0], (map(value[1][0], parameter => substituteReferenceElement(parameter, substitutions)), substituteReferenceType(value[1][1], substitutions))),
+    Type::genericFunction => (Type::genericFunction, (value[1][0], substituteReferenceType(value[1][1], filter(substitutions, item => !isPresent(filter(value[1][0], parameter => equal(parameter, item[0]))[0]))))),
+    Type::record => (Type::record, (substituteReferenceType(value[1][0], substitutions), substituteReferenceType(value[1][1], substitutions), equal(value[1][2], true), equal(value[1][3], true))),
+    Type::deferred => substituteReferenceDeferred(value[1][0], value[1][1], substitutions),
+    _ => value
+}
+}
+operation substituteReferenceElement(element, substitutions) {
+    return choose(equal(element[3], elementMetadata), (substituteReferenceType(element[0], substitutions), element[1], element[2], elementMetadata), substituteReferenceType(element, substitutions))
+}
+operation substituteReferenceArguments(transform, arguments, substitutions) {
+    return match (transform) {
+    Transform::referenceConditional => [arguments[0], map(arguments[1], pair => (pair[0], substituteReferenceType(pair[1], substitutions)))],
+    Transform::mapped => [substituteReferenceType(arguments[0], substitutions), arguments[1], substituteReferenceType(arguments[2], substitutions), arguments[3], arguments[4]],
+    _ => map(arguments, argument => substituteReferenceType(argument, substitutions))
+}
+}
+operation substituteReferenceDeferred(transform, arguments, substitutions) {
+    return match (transform) {
+        Transform::conditional => (Type::deferred, (Transform::referenceConditional, [arguments, substitutions])),
+        _ => (Type::deferred, (transform, substituteReferenceArguments(transform, arguments, substitutions)))
+    }
+}
+
+export operation materializeType(value) {
+    return match (value[0]) {
+    Type::named => materializeType(resolveNamedType(value)),
+    Type::deferred => materializeDeferred(value),
+    Type::union => unionType(map(value[1], member => materializeType(member))),
+    Type::intersection => intersectionType(map(value[1], member => materializeType(member))),
+    _ => value
+}
+}
+operation materializeDeferred(value) {
+    resolved := evaluateTransform(value[1][0], materializeArguments(value[1][0], value[1][1]))
+    return choose(equal(resolved, value), value, materializeType(resolved))
+}
+operation materializeArguments(transform, arguments) {
+    return match (transform) {
+        Transform::referenceConditional => arguments,
+        Transform::mapped => [materializeType(arguments[0]), arguments[1], materializeType(arguments[2]), arguments[3], arguments[4]],
+        _ => map(arguments, argument => materializeType(argument))
+    }
+}
+
+export operation tupleType(elements) {
+    return (Type::tuple, elements)
+}
+
+export operation listType(element) {
+    return (Type::list, element)
+}
+
+export operation structType(fields) {
+    return (Type::struct, fields)
+}
+export operation freshStructType(fields, explicitNames = absent) {
+    return (Type::struct, fields, true, explicitNames)
+}
+export operation markFreshType(value, explicitNames = absent) {
+    return choose(equal(value[0], Type::struct), freshStructType(value[1], explicitNames), value)
+}
+
+export operation parameterType(identity) {
+    return (Type::parameter, identity)
+}
+
+operation unionMembers(value) {
+    return match (value[0]) {
+    Type::union => value[1],
+    _           => [value]
+}
+}
+
+export operation unionType(members) {
+    candidates := unique(filter(flatten(map(members, member => unionMembers(member))), member => !equal(member[0], Type::never)))
+    normalized := choose(isPresent(filter(candidates, member => equal(member, literalType(booleanType(), "true")))[0]) && isPresent(filter(candidates, member => equal(member, literalType(booleanType(), "false")))[0]), flatten([[booleanType()], filter(candidates, member => !equal(member[0], Type::literal) || !equal(member[1][0][0], Type::boolean))]), candidates)
+    distinct := filter(normalized, member => !equal(member[0], Type::literal) || !isPresent(filter(normalized, other => equal(other, member[1][0]))[0]))
+    return choose(isPresent(filter(distinct, member => equal(member[0], Type::any))[0]), anyType(), choose(isPresent(filter(distinct, member => equal(member[0], Type::unknown))[0]), unknownType(), reducedUnion(distinct)))
+}
+
+operation reducedUnion(distinct) {
+    return match (isPresent(distinct[0]), isPresent(distinct[1])) {
+        false, _    => neverType(),
+        true, false => distinct[0],
+        true, true  => (Type::union, distinct)
+    }
+}
+
+operation intersectionMembers(value) {
+    return choose(equal(value[0], Type::intersection), value[1], [value])
+}
+export operation intersectionType(members) {
+    candidates := unique(flatten(map(members, member => intersectionMembers(member))))
+    distinct := filter(candidates, member => !equal(member[0], Type::unknown))
+    return choose(isPresent(filter(distinct, member => equal(member[0], Type::never))[0]), neverType(), choose(isPresent(filter(distinct, member => equal(member[0], Type::any))[0]), anyType(), reducedIntersection(distinct)))
+}
+
+operation reducedIntersection(distinct) {
+    unionMember := filter(distinct, member => equal(member[0], Type::union))[0]
+    return choose(isPresent(unionMember), unionType(map(unionMember[1], member => intersectionType(flatten([[member], filter(distinct, other => !equal(other, unionMember))])))), choose(intersectionContradiction(distinct), neverType(), collapsedIntersection(distinct)))
+}
+
+operation collapsedIntersection(distinct) {
+    return match (isPresent(distinct[0]), isPresent(distinct[1])) {
+        false, _ => unknownType(),
+        true, false => distinct[0],
+        _ => (Type::intersection, distinct)
+    }
+}
+
+operation primitiveType(value) {
+    return match (value[0]) {
+    Type::number | Type::string | Type::boolean | Type::bigint | Type::symbol | Type::null | Type::undefined | Type::void => true,
+    Type::literal => true,
+    _ => false
+}
+}
+operation intersectionContradiction(members) {
+    return isPresent(filter(members, left => primitiveType(left) && isPresent(filter(members, right => primitiveType(right) && !isAssignableTo(left, right) && !isAssignableTo(right, left) || equal(right[0], Type::object) || (equal(left[0], Type::null) || equal(left[0], Type::undefined) || equal(left[0], Type::void)) && isObjectType(right))[0]))[0])
+}
+
+export symbol typeAnnotations
+
+export symbol writeRestriction
+
+export operation annotateWithType(target, value) {
+    contribute((target, typeAnnotations), value)
+}
+
+export operation rawTypeOf(target) {
+    return choose(isPresent(target), choose(isPresent(facts((target, typeAnnotations))[0]), unionType(facts((target, typeAnnotations))), unknownType()), absent)
+}
+export operation typeOf(target) {
+    value := rawTypeOf(target)
+    return materializeType(value)
+}
+
+// A declared write contract does not widen the inferred initializer type.
+export operation restrictWritesTo(target, value) {
+    contribute((target, writeRestriction), value)
+}
+
+export operation writeTypeOf(target) {
+    restriction := get((target, writeRestriction))
+    return choose(isPresent(restriction), restriction, typeOf(target))
+}
+
+operation sameLength(left, right) {
+    return equal(length(left), length(right))
+}
+
+export operation inferTypeArguments(parameters, formal, actual) {
+    return map(parameters, parameter => inferredTypeArgument(parameter, formal, actual))
+}
+operation inferredTypeArgument(parameter, formal, actual) {
+    candidates := inferCandidates(parameter, formal, actual)
+    return choose(isPresent(candidates[0]), unionType(candidates), unknownType())
+}
+operation inferCandidates(parameter, formal, actual) {
+    return choose(isPresent(actual), match (formal[0], actual[0]) {
+    Type::parameter, _ => choose(equal(formal[1], parameter), [actual], []),
+    Type::list, Type::list | Type::promise, Type::promise => inferCandidates(parameter, formal[1], actual[1]),
+    Type::list, Type::tuple => flatten(map(actual[1], item => inferCandidates(parameter, formal[1], tupleReadType(item)))),
+    Type::tuple, Type::tuple => flatten(map(zip(formal[1], actual[1]), pair => inferCandidates(parameter, parameterValue(pair[0]), parameterValue(pair[1])))),
+    Type::struct, Type::struct => flatten(map(formal[1], field => inferCandidates(parameter, field[1], findField(actual[1], field[0])[1]))),
+    Type::function, Type::function | Type::constructor, Type::constructor => flatten([
+        flatten(map(zip(formal[1][0], actual[1][0]), pair => inferCandidates(parameter, inferenceParameterType(pair[0]), inferenceParameterType(pair[1])))),
+        inferCandidates(parameter, formal[1][1], actual[1][1])
+    ]),
+    Type::union, _ | Type::intersection, _ => flatten(map(formal[1], member => inferCandidates(parameter, member, actual))),
+    _ => []
+}, [])
+}
+operation inferenceParameterType(parameter) {
+    return choose(parameterRest(parameter), restElement(parameter), choose(parameterOptional(parameter), unionType([parameterValue(parameter), undefinedType()]), parameterValue(parameter)))
+}
+
+operation appendPath(path, segment) {
+    return flatten([path, [segment]])
+}
+
+operation problem(path, actual, expected, reason) {
+    return [(path, actual, expected, reason)]
+}
+
+// Descriptors contain only types. Source locations are supplied by the reporter.
+export operation compareTypes(actual, expected, mode) {
+    return compareAt(actual, expected, mode, [], [])
+}
+
+operation comparedPair(visited, actual, expected) {
+    return isPresent(filter(visited, pair => equal(pair[0], actual) && equal(pair[1], expected))[0])
+}
+operation compareAt(actual, expected, mode, path, visited) {
+    return choose(equal(actual, expected) || comparedPair(visited, actual, expected), [], choose(equal(actual[0], Type::named) || equal(expected[0], Type::named) || equal(actual[0], Type::deferred) || equal(expected[0], Type::deferred), compareResolvedPair(materializeType(actual), materializeType(expected), mode, path, flatten([visited, [(actual, expected)]])), compareNonidentical(actual, expected, mode, path, flatten([visited, [(actual, expected)]]))))
+}
+operation compareResolvedPair(actual, expected, mode, path, visited) {
+    original := last(visited)
+    return choose(isPresent(actual) && isPresent(expected), choose(equal(original[0], actual) && equal(original[1], expected), compareNonidentical(actual, expected, mode, path, visited), compareAt(actual, expected, mode, path, visited)), problem(path, actual, expected, Difference::unresolvedParameter))
+}
+
+operation compareNonidentical(actual, expected, mode, path, visited) {
+    return match (mode) {
+    Comparison::identical => compareDifferent(actual, expected, mode, path, visited),
+    _ => match (actual[0], expected[0]) {
+        Type::never, _ | _, Type::any | _, Type::unknown => [],
+        Type::any, Type::never => problem(path, actual, expected, Difference::incompatibleType),
+        Type::any, _ => [],
+        Type::unknown, _ | _, Type::never => problem(path, actual, expected, Difference::incompatibleType),
+        Type::undefined, Type::void => [],
+        Type::union, _ => compareActualUnion(actual, expected, mode, path, visited),
+        Type::literal, Type::union => compareExpectedUnion(actual, expected, mode, path, visited),
+        Type::literal, Type::enumMember => compareLiteralEnum(actual, expected, path),
+        Type::number, Type::enumMember => choose(equal(expected[1][1][0], Type::number), [], problem(path, actual, expected, Difference::incompatibleType)),
+        Type::enumMember, Type::union => compareExpectedUnion(actual, expected, mode, path, visited),
+        Type::enumMember, Type::enumMember => problem(path, actual, expected, Difference::incompatibleType),
+        Type::enumMember, _ => compareAt(literalType(actual[1][1], actual[1][2]), expected, mode, path, visited),
+        Type::literal, Type::literal => problem(path, actual, expected, Difference::incompatibleType),
+        Type::literal, _ => compareAt(actual[1][0], expected, mode, path, visited),
+        _, Type::object => choose(isObjectType(actual), [], problem(path, actual, expected, Difference::incompatibleType)),
+        _ => compareDifferent(actual, expected, mode, path, visited)
+    }
+}
+}
+
+operation isObjectType(value) {
+    return match (value[0]) {
+    Type::struct | Type::tuple | Type::list | Type::function | Type::constructor | Type::genericFunction | Type::promise | Type::intersection | Type::record => true,
+    _ => false
+}
+}
+
+operation compareDifferent(actual, expected, mode, path, visited) {
+    return match (actual[0], expected[0]) {
+    Type::genericFunction, Type::genericFunction => compareAt(instantiateType(actual[1], inferTypeArguments(actual[1][0], actual[1][1], expected[1][1])), expected[1][1], mode, path, visited),
+    Type::genericFunction, Type::intersection => compareExpectedIntersection(actual, expected, mode, path, visited),
+    Type::genericFunction, Type::union => compareExpectedUnion(actual, expected, mode, path, visited),
+    Type::intersection, Type::genericFunction => compareAt(actual, instantiateType(expected[1], map(expected[1][0], parameter => anyType())), mode, path, visited),
+    Type::genericFunction, _ => compareAt(instantiateType(actual[1], inferTypeArguments(actual[1][0], actual[1][1], expected)), expected, mode, path, visited),
+    _, Type::genericFunction => compareAt(actual, expected[1][1], mode, path, visited),
+    Type::parameter, _ | _, Type::parameter => problem(path, actual, expected, Difference::unresolvedParameter),
+    Type::union, _                          => compareActualUnion(actual, expected, mode, path, visited),
+    _, Type::union                          => compareExpectedUnion(actual, expected, mode, path, visited),
+    _, Type::intersection                   => compareExpectedIntersection(actual, expected, mode, path, visited),
+    Type::intersection, _                   => compareIntersection(actual, expected, mode, path, visited),
+    Type::struct, Type::struct              => compareFields(actual, expected, mode, path, visited),
+    Type::tuple, Type::tuple                => flatten([compareMutability(actual, expected, mode, path), compareTuple(actual, expected, mode, path, visited)]),
+    Type::list, Type::list                  => flatten([compareMutability(actual, expected, mode, path), compareAt(actual[1], expected[1], mode, appendPath(path, "element"), visited)]),
+    Type::tuple, Type::list                 => choose(equal(mode, Comparison::identical), problem(path, actual, expected, Difference::incompatibleType), flatten([compareMutability(actual, expected, mode, path), flatten(map(actual[1], item => compareAt(tupleReadType(item), expected[1], mode, appendPath(path, "element"), visited)))])),
+    Type::function, Type::function          => compareFunction(actual, expected, mode, path, visited),
+    Type::constructor, Type::constructor    => compareFunction(actual, expected, mode, path, visited),
+    Type::promise, Type::promise            => compareAt(actual[1], expected[1], mode, appendPath(path, "resolved"), visited),
+    Type::tuple, Type::struct | Type::list, Type::struct | Type::string, Type::struct => compareBuiltinObject(actual, expected, mode, path, visited),
+    _, Type::struct                        => choose(equal(mode, Comparison::assignable) && ((!isPresent(expected[1][0]) && !equal(actual[0], Type::null) && !equal(actual[0], Type::undefined) && !equal(actual[0], Type::void)) || ((equal(actual[0], Type::object) || equal(actual[0], Type::record)) && every(expected[1], field => fieldOptional(field)))), [], problem(path, actual, expected, Difference::incompatibleType)),
+    Type::struct, Type::record              => compareRecordFields(actual, expected, mode, path, visited),
+    Type::record, Type::record              => compareRecords(actual, expected, mode, path, visited),
+    Type::list, Type::record                => choose(numericRecord(expected), compareAt(actual[1], recordReadType(expected), mode, path, visited), problem(path, actual, expected, Difference::incompatibleType)),
+    Type::tuple, Type::record               => choose(numericRecord(expected), flatten(map(actual[1], item => compareAt(tupleReadType(item), recordReadType(expected), mode, path, visited))), problem(path, actual, expected, Difference::incompatibleType)),
+    Type::string, Type::record              => choose(numericRecord(expected), compareAt(stringType(), recordReadType(expected), mode, path, visited), problem(path, actual, expected, Difference::incompatibleType)),
+    Type::object, Type::record              => choose(equal(expected[1][2], true) && equal(mode, Comparison::assignable), [], problem(path, actual, expected, Difference::incompatibleType)),
+    _                                       => problem(path, actual, expected, Difference::incompatibleType)
+}
+}
+
+
+operation compareBuiltinObject(actual, expected, mode, path, visited) {
+    return choose(equal(mode, Comparison::identical), problem(path, actual, expected, Difference::incompatibleType), choose(isPresent(expected[1][0]) && every(expected[1], field => fieldOptional(field)) && !isPresent(filter(expected[1], field => isPresent(propertyType(actual, field[0])))[0]), problem(path, actual, expected, Difference::incompatibleType), flatten(map(expected[1], field => builtinFieldDifference(actual, field, mode, appendPath(path, field[0]), visited)))))
+}
+operation builtinFieldDifference(actual, field, mode, path, visited) {
+    value := propertyType(actual, field[0])
+    return choose(isPresent(value), compareAt(value, choose(fieldOptional(field), unionType([field[1], undefinedType()]), field[1]), mode, path, visited), choose(fieldOptional(field), [], problem(path, actual, field[1], Difference::missingField)))
+}
+
+operation compareLiteralEnum(actual, expected, path) {
+    return choose(equal(expected[1][1][0], Type::number) && equal(actual[1][0][0], Type::number) && equal(actual[1][1], expected[1][2]), [], problem(path, actual, expected, Difference::incompatibleType))
+}
+
+operation compareMutability(actual, expected, mode, path) {
+    return choose(equal(actual[2], true) && !equal(expected[2], true) || equal(mode, Comparison::identical) && !equal(equal(actual[2], true), equal(expected[2], true)), problem(path, actual, expected, Difference::incompatibleType), [])
+}
+
+operation fieldKeyType(field) {
+    return choose(isPresent(field[4]), field[4], stringType())
+}
+operation fieldVisibility(field) {
+    return choose(isPresent(field[6]), field[6], "public")
+}
+operation fieldVisibilityCompatible(actual, expected) {
+    return match (fieldVisibility(expected)) {
+    "private" => equal(fieldVisibility(actual), "private") && equal(actual[7], expected[7]),
+    "protected" => !equal(fieldVisibility(actual), "private") && equal(actual[7], expected[7]),
+    _ => equal(fieldVisibility(actual), "public")
+}
+}
+operation copyField(field, value, optional, readonly) {
+    return fieldType(field[0], value, optional, readonly, fieldKeyType(field), equal(field[5], true), fieldVisibility(field), field[7])
+}
+operation fieldInRecord(field, expected) {
+    return isAssignableTo(literalType(fieldKeyType(field), field[0]), expected[1][0]) || equal(fieldKeyType(field)[0], Type::number) && isAssignableTo(stringType(), expected[1][0]) || equal(field[5], true) && isAssignableTo(numberType(), expected[1][0])
+}
+operation numericRecord(value) {
+    return isAssignableTo(numberType(), value[1][0]) && !isAssignableTo(stringType(), value[1][0])
+}
+operation compareRecordFields(actual, expected, mode, path, visited) {
+    return choose(equal(mode, Comparison::identical), problem(path, actual, expected, Difference::incompatibleType), flatten(map(filter(actual[1], field => fieldInRecord(field, expected)), field => compareAt(field[1], recordReadType(expected), mode, appendPath(path, field[0]), visited))))
+}
+operation recordDomainsOverlap(left, right) {
+    return ((isAssignableTo(stringType(), left) || isAssignableTo(numberType(), left)) && (isAssignableTo(stringType(), right) || isAssignableTo(numberType(), right))) || (isAssignableTo(symbolType(), left) && isAssignableTo(symbolType(), right))
+}
+operation compareRecords(actual, expected, mode, path, visited) {
+    return match (mode) {
+    Comparison::identical => flatten([compareAt(actual[1][0], expected[1][0], mode, path, visited), compareAt(recordReadType(actual), recordReadType(expected), mode, path, visited)]),
+    _ => choose(recordDomainsOverlap(actual[1][0], expected[1][0]), compareAt(recordReadType(actual), recordReadType(expected), mode, path, visited), [])
+}
+}
+
+operation compareIntersection(actual, expected, mode, path, visited) {
+    return match (expected[0]) {
+    Type::struct => choose(isPresent(intersectionFields(actual[1])[0]) || !isPresent(expected[1][0]), compareFields(structType(intersectionFields(actual[1])), expected, mode, path, visited), problem(path, actual, expected, Difference::incompatibleType)),
+    Type::record => choose(every(actual[1], member => equal(member[0], Type::struct)), compareRecordFields(structType(intersectionFields(actual[1])), expected, mode, path, visited), choose(isPresent(filter(actual[1], member => noDifferences(compareAt(member, expected, mode, path, visited)))[0]), [], problem(path, actual, expected, Difference::incompatibleType))),
+    _ => choose(isPresent(filter(actual[1], member => noDifferences(compareAt(member, expected, mode, path, visited)))[0]), [], problem(path, actual, expected, Difference::incompatibleType))
+}
+}
+
+operation rawIntersectionFields(members) {
+    return flatten(map(members, member => match (member[0]) {
+    Type::struct => member[1],
+    Type::intersection => rawIntersectionFields(member[1]),
+    Type::named => rawIntersectionFields([materializeType(member)]),
+    _ => []
+}))
+}
+
+operation intersectionFields(members) {
+    fields := rawIntersectionFields(members)
+    return map(unique(map(fields, field => field[0])), name => mergedIntersectionField(fields, name))
+}
+
+operation mergedIntersectionField(fields, name) {
+    matches := filter(fields, field => equal(field[0], name))
+    return copyField(matches[0], intersectionType(map(matches, field => field[1])), every(matches, field => fieldOptional(field)), isPresent(filter(matches, field => equal(field[3], true))[0]))
+}
+
+operation compareFunction(actual, expected, mode, path, visited) {
+    parameters := compareFunctionParameters(expandRestTuples(actual[1][0]), expandRestTuples(expected[1][0]), mode, path, visited)
+    result := choose(equal(mode, Comparison::assignable) && equal(expected[1][1][0], Type::void), [], compareAt(actual[1][1], expected[1][1], mode, appendPath(path, "return"), visited))
+    return flatten([parameters, result])
+}
+
+operation requiredParameters(parameters) {
+    return filter(parameters, parameter => !parameterOptional(parameter) && !parameterRest(parameter))
+}
+operation expandRestTuples(parameters) {
+    return flatten(map(parameters, parameter => choose(parameterRest(parameter) && equal(parameterValue(parameter)[0], Type::tuple), map(parameterValue(parameter)[1], item => parameterSpec(parameterValue(item), parameterOptional(item), parameterRest(item))), [parameter])))
+}
+operation restElement(parameter) {
+    return choose(equal(parameterValue(parameter)[0], Type::list), parameterValue(parameter)[1], parameterValue(parameter))
+}
+operation compareFunctionParameters(actual, expected, mode, path, visited) {
+    return match (isPresent(actual[0]), isPresent(expected[0])) {
+    false, false => [],
+    false, true => choose(equal(mode, Comparison::identical), problem(path, actual, expected, Difference::functionArity), []),
+    true, false => choose(isPresent(requiredParameters(actual)[0]), problem(path, actual, expected, Difference::functionArity), []),
+    true, true => choose(parameterRest(actual[0]) || parameterRest(expected[0]), compareRestParameters(actual, expected, mode, path, visited), flatten([
+        choose(equal(mode, Comparison::identical), compareAt(inferenceParameterType(actual[0]), inferenceParameterType(expected[0]), mode, appendPath(path, "parameter"), visited), compareAt(inferenceParameterType(expected[0]), inferenceParameterType(actual[0]), mode, appendPath(path, "parameter"), visited)),
+        choose(equal(mode, Comparison::identical) && !equal(parameterOptional(expected[0]), parameterOptional(actual[0])), problem(path, actual, expected, Difference::functionArity), []),
+        compareFunctionParameters(tail(actual), tail(expected), mode, path, visited)
+    ]))
+}
+}
+
+operation compareRestParameters(actual, expected, mode, path, visited) {
+    left := choose(parameterRest(actual[0]), restElement(actual[0]), parameterValue(actual[0]))
+    right := choose(parameterRest(expected[0]), restElement(expected[0]), parameterValue(expected[0]))
+    differences := choose(equal(mode, Comparison::identical), compareAt(left, right, mode, appendPath(path, "parameter"), visited), compareAt(right, left, mode, appendPath(path, "parameter"), visited))
+    return flatten([differences, match (parameterRest(actual[0]), parameterRest(expected[0])) {
+        true, true => [],
+        true, false => compareFunctionParameters(actual, tail(expected), mode, path, visited),
+        false, true => compareFunctionParameters(tail(actual), expected, mode, path, visited),
+        _ => []
+    }])
+}
+
+operation compareActualUnion(actual, expected, mode, path, visited) {
+    return match (mode) {
+    Comparison::identical => choose(equal(expected[0], Type::union) && everyMemberHasEqual(actual[1], expected[1]) && everyMemberHasEqual(expected[1], actual[1]), [], problem(path, actual, expected, Difference::incompatibleType)),
+    _                     => flatten(map(actual[1], member => compareAt(member, expected, mode, path, visited)))
+}
+}
+
+// A successful branch ends the search; recursive unions otherwise repeat large
+// descriptor comparisons even after assignability has already been established.
+operation compareExpectedUnion(actual, expected, mode, path, visited) {
+    return match (mode) {
+    Comparison::identical => problem(path, actual, expected, Difference::incompatibleType),
+    _                     => choose(isPresent(find(expected[1], member => choose(noDifferences(compareAt(stripFreshTop(actual), member, mode, path, visited)), member, absent))), freshUnionDifferences(actual, expected, path), problem(path, actual, expected, Difference::incompatibleType))
+}
+}
+
+operation stripFreshTop(value) {
+    return choose(equal(value[0], Type::struct) && equal(value[2], true), structType(value[1]), value)
+}
+operation freshObject(value) {
+    return equal(value[0], Type::struct) && equal(value[2], true)
+}
+operation expectedFields(value) {
+    return match (value[0]) {
+    Type::struct => value[1],
+    Type::intersection | Type::union => flatten(map(value[1], member => expectedFields(member))),
+    Type::named => expectedFields(materializeType(value)),
+    _ => []
+}
+}
+operation openObject(value) {
+    return match (value[0]) {
+    Type::record | Type::any | Type::unknown | Type::object => true,
+    Type::struct => !isPresent(value[1][0]),
+    Type::intersection | Type::union => isPresent(filter(value[1], member => openObject(member))[0]),
+    Type::named => openObject(materializeType(value)),
+    _ => false
+}
+}
+operation explicitlyFreshField(actual, field) {
+    return choose(isPresent(actual[3]), isPresent(filter(actual[3], name => equal(name, field[0]))[0]), true)
+}
+operation freshExtras(actual, expected, path) {
+    return choose(freshObject(actual) && !openObject(expected), flatten(map(filter(actual[1], field => explicitlyFreshField(actual, field) && !isPresent(findField(expectedFields(expected), field[0]))), field => problem(appendPath(path, field[0]), field[1], expected, Difference::extraField))), [])
+}
+operation freshUnionDifferences(actual, expected, path) {
+    return choose(freshObject(actual), freshUnionObjectDifferences(actual, expected, path), [])
+}
+operation freshUnionObjectDifferences(actual, expected, path) {
+    applicable := filter(expected[1], member => isAssignableTo(stripFreshTop(actual), member))
+    return freshExtras(actual, (Type::union, applicable), path)
+}
+operation compareExpectedIntersection(actual, expected, mode, path, visited) {
+    return flatten([
+    flatten(map(expected[1], member => compareAt(stripFreshTop(actual), member, mode, path, visited))),
+    choose(equal(mode, Comparison::assignable), freshExtras(actual, expected, path), [])
+])
+}
+
+operation everyMemberHasEqual(left, right) {
+    return every(left, member => isPresent(filter(right, other => isIdenticalTo(member, other))[0]))
+}
+
+operation compareFields(actual, expected, mode, path, visited) {
+    required := flatten(map(expected[1], field => compareField(actual, field, mode, appendPath(path, field[0]), visited)))
+    extras := match (mode) {
+        Comparison::identical => flatten(map(filter(actual[1], field => !isPresent(findField(expected[1], field[0]))), field => problem(appendPath(path, field[0]), field[1], expected, Difference::extraField))),
+        _                     => freshExtras(actual, expected, path)
+    }
+    weak := choose(equal(mode, Comparison::assignable) && isPresent(actual[1][0]) && isPresent(expected[1][0]) && every(expected[1], field => fieldOptional(field)) && !isPresent(filter(actual[1], field => isPresent(findField(expected[1], field[0])))[0]), problem(path, actual, expected, Difference::incompatibleType), [])
+    return flatten([required, extras, weak])
+}
+
+operation fieldOptional(field) {
+    return equal(field[2], true)
+}
+operation findField(fields, name) {
+    return filter(fields, field => equal(field[0], name))[0]
+}
+operation compareField(actual, field, mode, path, visited) {
+    found := findField(actual[1], field[0])
+    return match (isPresent(found)) {
+        false => choose(fieldOptional(field) && equal(mode, Comparison::assignable), [], problem(path, actual, field[1], Difference::missingField)),
+        true => flatten([
+            choose(!fieldVisibilityCompatible(found, field), problem(path, found[1], field[1], Difference::inaccessibleField), []),
+            choose(fieldOptional(found) && !fieldOptional(field), problem(path, found[1], field[1], Difference::optionalField), []),
+            choose(equal(mode, Comparison::identical) && !equal(fieldOptional(found), fieldOptional(field)), problem(path, found[1], field[1], Difference::optionalField), []),
+            compareAt(found[1], choose(fieldOptional(field) && equal(mode, Comparison::assignable), unionType([field[1], undefinedType()]), field[1]), mode, path, visited)
+        ])
+    }
+}
+
+operation tupleReadType(element) {
+    return choose(parameterOptional(element), unionType([parameterValue(element), undefinedType()]), choose(parameterRest(element), restElement(element), parameterValue(element)))
+}
+operation compareTuple(actual, expected, mode, path, visited) {
+    return compareTupleElements(expandRestTuples(actual[1]), expandRestTuples(expected[1]), mode, path, [], visited)
+}
+
+operation compareTupleElements(actual, expected, mode, path, preceding = [], visited) {
+    return match (isPresent(actual[0]), isPresent(expected[0])) {
+    false, false => [],
+    false, true => choose(equal(mode, Comparison::assignable) && !isPresent(requiredParameters(expected)[0]), [], problem(path, actual, expected, Difference::tupleLength)),
+    true, false => problem(path, actual, expected, Difference::tupleLength),
+    true, true => compareTupleHead(actual, expected, mode, path, preceding, visited)
+}
+}
+
+operation compareTupleHead(actual, expected, mode, path, preceding, visited) {
+    location := appendPath(path, concat(["[", text(length(preceding)), "]"]))
+    value := compareAt(tupleReadType(actual[0]), tupleReadType(expected[0]), mode, location, visited)
+    metadata := choose(equal(mode, Comparison::identical) && (!equal(parameterOptional(actual[0]), parameterOptional(expected[0])) || !equal(parameterRest(actual[0]), parameterRest(expected[0]))), problem(location, actual[0], expected[0], Difference::tupleLength), [])
+    following := match (parameterRest(actual[0]), parameterRest(expected[0])) {
+        true, true => [],
+        true, false => problem(location, actual, expected, Difference::tupleLength),
+        false, true => compareTupleElements(tail(actual), expected, mode, path, flatten([preceding, [true]]), visited),
+        false, false => compareTupleElements(tail(actual), tail(expected), mode, path, flatten([preceding, [true]]), visited)
+    }
+    return flatten([value, metadata, following])
+}
+
+operation noDifferences(differences) {
+    return !isPresent(differences[0])
+}
+
+export operation isIdenticalTo(left, right) {
+    return match (left[0]) {
+    Type::never => equal(left, right),
+    _ => noDifferences(compareTypes(left, right, Comparison::identical))
+}
+}
+
+export operation isAssignableTo(left, right) {
+    return match (left[0]) {
+    Type::never => true,
+    _ => noDifferences(compareTypes(left, right, Comparison::assignable))
+}
+}
+
+// Explicit generic descriptors: (parameter identity list, body descriptor).
+export operation genericType(parameters, body) {
+    return (parameters, body)
+}
+
+export operation instantiateType(generic, arguments) {
+    return choose(sameLength(generic[0], arguments), substituteType(generic[1], zip(generic[0], arguments)), absent)
+}
+
+operation substituteType(value, substitutions) {
+    return match (value[0]) {
+    Type::parameter => choose(isPresent(lookup(substitutions, value[1])), lookup(substitutions, value[1]), value),
+    Type::named => namedType(value[1][0], map(value[1][1], argument => substituteType(argument, substitutions))),
+    Type::tuple     => choose(equal(value[2], true), readonlyType(tupleType(map(value[1], item => substituteElement(item, substitutions)))), tupleType(map(value[1], item => substituteElement(item, substitutions)))),
+    Type::list      => choose(equal(value[2], true), readonlyType(listType(substituteType(value[1], substitutions))), listType(substituteType(value[1], substitutions))),
+    Type::union     => unionType(map(value[1], item => substituteType(item, substitutions))),
+    Type::intersection => intersectionType(map(value[1], item => substituteType(item, substitutions))),
+    Type::struct    => structType(map(value[1], field => copyField(field, substituteType(field[1], substitutions), fieldOptional(field), equal(field[3], true)))),
+    Type::function => functionType(map(value[1][0], parameter => parameterSpec(substituteType(parameterValue(parameter), substitutions), parameterOptional(parameter), parameterRest(parameter))), substituteType(value[1][1], substitutions)),
+    Type::deferred => substituteDeferred(value[1][0], value[1][1], substitutions),
+    Type::record => (Type::record, (substituteType(value[1][0], substitutions), substituteType(value[1][1], substitutions), equal(value[1][2], true), equal(value[1][3], true))),
+    Type::promise => promiseType(substituteType(value[1], substitutions)),
+    Type::constructor => constructorType(map(value[1][0], parameter => parameterSpec(substituteType(parameterValue(parameter), substitutions), parameterOptional(parameter), parameterRest(parameter))), substituteType(value[1][1], substitutions)),
+    Type::genericFunction => genericFunctionType(value[1][0], substituteType(value[1][1], filter(substitutions, item => !isPresent(filter(value[1][0], parameter => equal(parameter, item[0]))[0])))),
+    _               => value
+}
+}
+
+operation substituteElement(value, substitutions) {
+    return choose(equal(value[3], elementMetadata), tupleElementSpec(substituteType(parameterValue(value), substitutions), parameterOptional(value), parameterRest(value)), substituteType(value, substitutions))
+}
+
+operation substituteDeferred(transform, arguments, substitutions) {
+    return match (transform) {
+    Transform::referenceConditional => substituteConditional(arguments[0], map(arguments[1], pair => (pair[0], substituteType(pair[1], substitutions)))),
+    Transform::mapped => mappedType(substituteType(arguments[0], substitutions), arguments[1], substituteType(arguments[2], substitutions), arguments[3], arguments[4]),
+    Transform::conditional => substituteConditional(arguments, substitutions),
+    _ => evaluateTransform(transform, map(arguments, item => substituteType(item, substitutions)))
+}
+}
+
+operation substituteConditional(arguments, substitutions) {
+    actual := materializeType(substituteType(arguments[0], substitutions))
+    return choose(equal(arguments[0][0], Type::parameter) && equal(actual[0], Type::union), unionType(map(actual[1], member => conditionalMember(arguments, substitutions, member))), choose(equal(arguments[0][0], Type::parameter) && equal(actual[0], Type::never), neverType(), conditionalType(actual, substituteType(arguments[1], substitutions), substituteType(arguments[2], substitutions), substituteType(arguments[3], substitutions))))
+}
+
+operation conditionalMember(arguments, substitutions, member) {
+    overrides := flatten([[(arguments[0][1], member)], filter(substitutions, substitution => !equal(substitution[0], arguments[0][1]))])
+    return conditionalType(member, substituteType(arguments[1], overrides), substituteType(arguments[2], overrides), substituteType(arguments[3], overrides))
+}
+
+// Renderers are ordinary authored functions as well.
+operation joinStrings(parts, separator) {
+    return match (isPresent(parts[0]), isPresent(parts[1])) {
+    false, _    => "",
+    true, false => parts[0],
+    true, true  => concat([parts[0], separator, joinStrings(tail(parts), separator)])
+}
+}
+
+export operation describeType(value) {
+    return match (value[0]) {
+    Type::number    => "number",
+    Type::string    => "string",
+    Type::boolean   => "boolean",
+    Type::unknown   => "unknown",
+    Type::any       => "any",
+    Type::never     => "never",
+    Type::null      => "null",
+    Type::undefined => "undefined",
+    Type::void      => "void",
+    Type::object    => "object",
+    Type::bigint    => "bigint",
+    Type::symbol    => "symbol",
+    Type::literal   => value[1][1],
+    Type::parameter => "unresolved type parameter",
+    Type::tuple     => concat(["[", joinStrings(map(value[1], item => concat([choose(parameterRest(item), "...", ""), describeType(parameterValue(item)), choose(parameterOptional(item), "?", "")])), ", "), "]"]),
+    Type::list      => concat(["List<", describeType(value[1]), ">"]),
+    Type::union     => joinStrings(map(value[1], item => describeType(item)), " | "),
+    Type::intersection => joinStrings(map(value[1], item => describeType(item)), " & "),
+    Type::function => concat(["(", joinStrings(map(value[1][0], parameter => describeType(parameterValue(parameter))), ", "), ") => ", describeType(value[1][1])]),
+    Type::deferred => "deferred generic type operation",
+    Type::record => concat(["Record<", describeType(value[1][0]), ", ", describeType(value[1][1]), ">"]),
+    Type::promise => concat(["Promise<", describeType(value[1]), ">"]),
+    Type::constructor => concat(["new (", joinStrings(map(value[1][0], parameter => describeType(parameterValue(parameter))), ", "), ") => ", describeType(value[1][1])]),
+    Type::enumMember => concat(["enum member ", value[1][2]]),
+    Type::genericFunction => concat(["<", text(length(value[1][0])), " type parameters> ", describeType(value[1][1])]),
+    Type::named => "named recursive type",
+    Type::struct    => concat(["{ ", joinStrings(map(value[1], field => concat([field[0], ": ", describeType(field[1])])), ", "), " }"]),
+    _               => "<invalid type descriptor>"
+}
+}
+
+export operation describeDifference(item) {
+    location := choose(isPresent(item[0][0]), joinStrings(item[0], "."), "value")
+    return match (item[3]) {
+        Difference::invariantList       => concat(["Mutable list element types must be identical: ", describeType(item[1]), " is not assignable to ", describeType(item[2]), " at ", location]),
+        Difference::missingField        => concat(["Missing required field ", location]),
+        Difference::extraField          => concat(["Unexpected field ", location]),
+        Difference::tupleLength         => concat(["Tuple length differs at ", location]),
+        Difference::unresolvedParameter => concat(["Unresolved type parameter at ", location]),
+        Difference::inaccessibleField => concat(["Private or protected field declarations differ at ", location]),
+        _                               => concat([describeType(item[1]), " is not assignable to ", describeType(item[2]), " at ", location])
+    }
+}
+
+// Point to the checked expression; advanced source tracing is a separate example.
+export operation reportDifference(item, target) {
+    error(describeDifference(item), [(target, absent)])
+}
+
+// Widen mutable inference recursively while preserving explicit annotation descriptors.
+export operation widenType(value) {
+    return match (value[0]) {
+    Type::literal => value[1][0],
+    Type::tuple => choose(equal(value[2], true), value, listType(unionType(map(value[1], item => widenType(tupleReadType(item)))))),
+    Type::list => choose(equal(value[2], true), value, listType(widenType(value[1]))),
+    Type::struct => structType(map(value[1], field => copyField(field, choose(equal(field[3], true), field[1], widenType(field[1])), fieldOptional(field), equal(field[3], true)))),
+    Type::union => unionType(map(value[1], item => widenType(item))),
+    _ => value
+}
+}
+
+export operation propertyType(value, name) {
+    return propertyResolved(materializeType(value), name)
+}
+operation propertyResolved(value, name) {
+    return match (value[0]) {
+    Type::any => anyType(),
+    Type::record => choose(isAssignableTo(literalType(stringType(), name), value[1][0]), recordReadType(value), absent),
+    Type::struct => fieldReadType(findField(value[1], name)),
+    Type::intersection => intersectionProperty(value[1], name),
+    Type::union => choose(every(value[1], member => isPresent(propertyType(member, name))), unionType(map(value[1], member => propertyType(member, name))), absent),
+    Type::tuple => choose(equal(name, "length"), tupleLengthType(value[1]), tupleIndex(value[1], name)),
+    Type::list => choose(equal(name, "length"), numberType(), absent),
+    Type::string => choose(equal(name, "length"), numberType(), absent),
+    Type::literal => propertyType(value[1][0], name),
+    _ => absent
+}
+}
+
+operation intersectionProperty(members, name) {
+    properties := filter(map(members, member => propertyType(member, name)), item => isPresent(item))
+    return choose(isPresent(properties[0]), intersectionType(properties), absent)
+}
+
+operation fieldReadType(field) {
+    return choose(isPresent(field), choose(fieldOptional(field), unionType([field[1], undefinedType()]), field[1]), absent)
+}
+
+export operation propertyReadonly(value, name) {
+    return propertyReadonlyResolved(materializeType(value), name)
+}
+operation propertyReadonlyResolved(value, name) {
+    return match (value[0]) {
+    Type::record => equal(value[1][3], true),
+    Type::list | Type::tuple => equal(value[2], true) || equal(name, "length") && equal(value[0], Type::tuple),
+    Type::struct => equal(findField(value[1], name)[3], true),
+    Type::union | Type::intersection => isPresent(filter(value[1], member => propertyReadonly(member, name))[0]),
+    _ => false
+}
+}
+
+operation unresolved(value) {
+    return match (value[0]) {
+    Type::parameter | Type::deferred => true,
+    Type::union | Type::intersection => isPresent(filter(value[1], member => unresolved(member))[0]),
+    Type::tuple => isPresent(filter(value[1], member => unresolved(parameterValue(member)))[0]),
+    Type::list => unresolved(value[1]),
+    Type::struct => isPresent(filter(value[1], field => unresolved(field[1]))[0]),
+    Type::function | Type::constructor => unresolved(value[1][1]) || isPresent(filter(value[1][0], parameter => unresolved(parameterValue(parameter)))[0]),
+    Type::promise => unresolved(value[1]),
+    Type::named => isPresent(filter(value[1][1], argument => unresolved(argument))[0]),
+    Type::record => unresolved(value[1][0]) || unresolved(value[1][1]),
+    _ => false
+}
+}
+operation unresolvedShape(value) {
+    return equal(value[0], Type::parameter) || equal(value[0], Type::deferred)
+}
+operation defer(transform, arguments) {
+    return (Type::deferred, (transform, arguments))
+}
+
+export operation keyofType(value) {
+    return choose(equal(value[0], Type::named), keyofType(resolveNamedType(value)), choose(unresolvedShape(value), defer(Transform::keyof, [value]), concreteKeyof(value)))
+}
+operation concreteKeyof(value) {
+    return match (value[0]) {
+    Type::struct => unionType(map(filter(value[1], field => equal(fieldVisibility(field), "public")), field => literalType(fieldKeyType(field), field[0]))),
+    Type::union => unionType(filter(unionMembers(keyofType(value[1][0])), key => every(value[1], member => isAssignableTo(key, keyofType(member))))),
+    Type::intersection => unionType(map(value[1], member => keyofType(member))),
+    Type::list => unionType([numberType(), literalType(stringType(), "length")]),
+    Type::tuple => unionType(flatten([[numberType(), literalType(stringType(), "length")], tupleKeys(value[1])])),
+    Type::any => unionType([stringType(), numberType(), symbolType()]),
+    Type::record => value[1][0],
+    _ => neverType()
+}
+}
+
+export operation indexedAccessType(value, key) {
+    return choose(equal(value[0], Type::named) || equal(key[0], Type::named), indexedAccessType(resolveNamedType(value), resolveNamedType(key)), choose(unresolvedShape(value) || unresolvedShape(key), defer(Transform::indexed, [value, key]), concreteIndexedAccess(value, key)))
+}
+operation concreteIndexedAccess(value, key) {
+    return match (key[0]) {
+    Type::union => unionType(map(key[1], member => indexedAccessType(value, member))),
+    Type::literal => match (value[0]) {
+        Type::tuple => choose(equal(key[1][0][0], Type::number), tupleIndex(value[1], key[1][1], [], true), propertyType(value, key[1][1])),
+        Type::list => choose(equal(key[1][0][0], Type::number), value[1], propertyType(value, key[1][1])),
+        Type::record => choose(isAssignableTo(key, value[1][0]), recordReadType(value), absent),
+        _ => propertyType(value, key[1][1])
+    },
+    Type::number => match (value[0]) {
+        Type::tuple => unionType(map(value[1], item => tupleReadType(item))),
+        Type::list => value[1],
+        Type::record => choose(isAssignableTo(key, value[1][0]), recordReadType(value), absent),
+        _ => absent
+    },
+    _ => match (value[0]) {
+        Type::any => anyType(),
+        Type::record => choose(isAssignableTo(key, value[1][0]), recordReadType(value), absent),
+        _ => absent
+    }
+}
+}
+
+operation tupleIndex(items, index, preceding = [], allowRest = false) {
+    return choose(isPresent(items[0]), choose(equal(text(length(preceding)), index) || allowRest && parameterRest(items[0]), tupleReadType(items[0]), tupleIndex(tail(items), index, flatten([preceding, [true]]), allowRest)), absent)
+}
+
+operation tupleKeys(items, preceding = []) {
+    return choose(isPresent(items[0]), flatten([[literalType(stringType(), text(length(preceding)))], tupleKeys(tail(items), flatten([preceding, [true]]))]), [])
+}
+operation tupleLengthType(items) {
+    return choose(isPresent(filter(items, item => parameterRest(item))[0]), numberType(), unionType(tupleLengths(items)))
+}
+operation tupleLengths(items, preceding = []) {
+    return choose(isPresent(items[0]), flatten([choose(parameterOptional(items[0]), [literalType(numberType(), text(length(preceding)))], []), tupleLengths(tail(items), flatten([preceding, [true]]))]), [literalType(numberType(), text(length(preceding)))])
+}
+
+export operation partialType(value) {
+    return choose(equal(value[0], Type::named), partialType(resolveNamedType(value)), choose(unresolvedShape(value), defer(Transform::partial, [value]), match (value[0]) {
+    Type::struct => structType(map(value[1], field => copyField(field, field[1], true, equal(field[3], true)))),
+    Type::tuple => preserveTupleReadonly(value, tupleType(map(value[1], item => tupleElementSpec(parameterValue(item), !parameterRest(item), parameterRest(item))))),
+    Type::union => unionType(map(value[1], member => partialType(member))),
+    Type::record => (Type::record, (value[1][0], value[1][1], true, equal(value[1][3], true))),
+    _ => value
+}))
+}
+export operation requiredType(value) {
+    return choose(unresolvedShape(value), defer(Transform::required, [value]), match (value[0]) {
+    Type::named => requiredType(resolveNamedType(value)),
+    Type::struct => structType(map(value[1], field => copyField(field, field[1], false, equal(field[3], true)))),
+    Type::tuple => preserveTupleReadonly(value, tupleType(map(value[1], item => tupleElementSpec(parameterValue(item), false, parameterRest(item))))),
+    Type::union => unionType(map(value[1], member => requiredType(member))),
+    Type::record => (Type::record, (value[1][0], value[1][1], false, equal(value[1][3], true))),
+    _ => value
+})
+}
+operation preserveTupleReadonly(original, result) {
+    return choose(equal(original[2], true), readonlyType(result), result)
+}
+export operation readonlyType(value) {
+    return choose(unresolvedShape(value), defer(Transform::readonly, [value]), match (value[0]) {
+    Type::named => readonlyType(resolveNamedType(value)),
+    Type::struct => structType(map(value[1], field => copyField(field, field[1], fieldOptional(field), true))),
+    Type::list | Type::tuple => (value[0], value[1], true),
+    Type::record => (Type::record, (value[1][0], value[1][1], equal(value[1][2], true), true)),
+    _ => value
+})
+}
+export operation pickType(value, keys) {
+    return choose(equal(value[0], Type::named), pickType(resolveNamedType(value), keys), choose(unresolved(value) || unresolved(keys), defer(Transform::pick, [value, keys]), choose(equal(value[0], Type::struct), structType(filter(value[1], field => isAssignableTo(literalType(fieldKeyType(field), field[0]), keys))), value)))
+}
+export operation omitType(value, keys) {
+    return choose(equal(value[0], Type::named), omitType(resolveNamedType(value), keys), choose(unresolved(value) || unresolved(keys), defer(Transform::omit, [value, keys]), choose(equal(value[0], Type::struct), structType(filter(value[1], field => !isAssignableTo(literalType(fieldKeyType(field), field[0]), keys))), value)))
+}
+export operation excludeType(value, excluded) {
+    return choose(unresolved(value) || unresolved(excluded), defer(Transform::exclude, [value, excluded]), unionType(filter(unionMembers(value), member => !isAssignableTo(member, excluded))))
+}
+export operation extractType(value, selected) {
+    return choose(unresolved(value) || unresolved(selected), defer(Transform::extract, [value, selected]), unionType(filter(unionMembers(value), member => isAssignableTo(member, selected))))
+}
+export operation nonNullableType(value) {
+    return choose(equal(value[0], Type::named), nonNullableType(resolveNamedType(value)), choose(unresolved(value), defer(Transform::nonNullable, [value]), excludeType(value, unionType([nullType(), undefinedType()]))))
+}
+export operation returnType(value) {
+    return choose(unresolvedShape(value), defer(Transform::return, [value]), match (value[0]) {
+    Type::named => returnType(resolveNamedType(value)),
+    Type::genericFunction => returnType(instantiateType(value[1], map(value[1][0], parameter => unknownType()))),
+    Type::function => value[1][1],
+    Type::intersection => returnType(lastMember(value[1])),
+    Type::any => anyType(),
+    Type::never => neverType(),
+    _ => unknownType()
+})
+}
+export operation parametersType(value) {
+    return choose(unresolvedShape(value), defer(Transform::parameters, [value]), match (value[0]) {
+    Type::named => parametersType(resolveNamedType(value)),
+    Type::genericFunction => parametersType(instantiateType(value[1], map(value[1][0], parameter => unknownType()))),
+    Type::function => tupleType(map(value[1][0], parameter => tupleElementSpec(parameterValue(parameter), parameterOptional(parameter), parameterRest(parameter)))),
+    Type::intersection => parametersType(lastMember(value[1])),
+    Type::any => listType(unknownType()),
+    _ => neverType()
+})
+}
+operation lastMember(members) {
+    return choose(isPresent(members[1]), lastMember(tail(members)), members[0])
+}
+export operation conditionalType(value, constraint, yes, no) {
+    return choose(unresolved(value) || unresolved(constraint), defer(Transform::conditional, [value, constraint, yes, no]), choose(equal(value[0], Type::any) && !equal(constraint[0], Type::any) && !equal(constraint[0], Type::unknown), unionType([yes, no]), choose(isAssignableTo(value, constraint), yes, no)))
+}
+
+operation evaluateTransform(transform, arguments) {
+    return match (transform) {
+    Transform::keyof => keyofType(arguments[0]),
+    Transform::indexed => indexedAccessType(arguments[0], arguments[1]),
+    Transform::partial => partialType(arguments[0]),
+    Transform::required => requiredType(arguments[0]),
+    Transform::readonly => readonlyType(arguments[0]),
+    Transform::pick => pickType(arguments[0], arguments[1]),
+    Transform::omit => omitType(arguments[0], arguments[1]),
+    Transform::exclude => excludeType(arguments[0], arguments[1]),
+    Transform::extract => extractType(arguments[0], arguments[1]),
+    Transform::nonNullable => nonNullableType(arguments[0]),
+    Transform::return => returnType(arguments[0]),
+    Transform::parameters => parametersType(arguments[0]),
+    Transform::conditional => conditionalType(arguments[0], arguments[1], arguments[2], arguments[3]),
+    Transform::record => recordType(arguments[0], arguments[1]),
+    Transform::mapped => mappedType(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4]),
+    Transform::awaited => awaitedType(arguments[0]),
+    Transform::instance => instanceType(arguments[0]),
+    Transform::constructorParameters => constructorParametersType(arguments[0]),
+    Transform::referenceConditional => substituteConditional(arguments[0], arguments[1])
+}
+}
+
+export operation awaitedType(value) {
+    return choose(unresolvedShape(value), defer(Transform::awaited, [value]), match (value[0]) {
+    Type::named => awaitedType(resolveNamedType(value)),
+    Type::promise => awaitedType(value[1]),
+    Type::union => unionType(map(value[1], member => awaitedType(member))),
+    _ => value
+})
+}
+export operation instanceType(value) {
+    return choose(unresolvedShape(value), defer(Transform::instance, [value]), match (value[0]) {
+    Type::named => instanceType(resolveNamedType(value)),
+    Type::genericFunction => instanceType(instantiateType(value[1], map(value[1][0], parameter => unknownType()))),
+    Type::constructor => value[1][1],
+    Type::intersection => instanceType(lastMember(value[1])),
+    Type::any => anyType(),
+    _ => neverType()
+})
+}
+export operation constructorParametersType(value) {
+    return choose(unresolvedShape(value), defer(Transform::constructorParameters, [value]), match (value[0]) {
+    Type::named => constructorParametersType(resolveNamedType(value)),
+    Type::genericFunction => constructorParametersType(instantiateType(value[1], map(value[1][0], parameter => unknownType()))),
+    Type::constructor => tupleType(map(value[1][0], parameter => tupleElementSpec(parameterValue(parameter), parameterOptional(parameter), parameterRest(parameter)))),
+    Type::intersection => constructorParametersType(lastMember(value[1])),
+    Type::any => listType(unknownType()),
+    _ => neverType()
+})
+}
+
+operation recordReadType(value) {
+    return choose(equal(value[1][2], true), unionType([value[1][1], undefinedType()]), value[1][1])
+}
+export operation recordType(keys, value) {
+    return choose(equal(keys[0], Type::named), recordType(materializeType(keys), value), choose(unresolved(keys), defer(Transform::record, [keys, value]), choose(every(unionMembers(keys), key => equal(key[0], Type::literal)), structType(map(unionMembers(keys), key => fieldType(key[1][1], value, false, false, key[1][0]))), (Type::record, (keys, value, false, false)))))
+}
+
+export operation mappedType(keys, identity, body, optional = false, readonly = false) {
+    return choose(equal(keys[0], Type::named), mappedType(materializeType(keys), identity, body, optional, readonly), choose(unresolved(keys), defer(Transform::mapped, [keys, identity, body, optional, readonly]), choose(every(unionMembers(keys), key => equal(key[0], Type::literal)), structType(map(unionMembers(keys), key => fieldType(key[1][1], instantiateType(genericType([identity], body), [key]), optional, readonly, key[1][0]))), (Type::record, (keys, instantiateType(genericType([identity], body), [keys]), optional, readonly)))))
+}

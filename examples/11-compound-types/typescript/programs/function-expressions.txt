@@ -1,0 +1,10 @@
+const identity = <T>(value: T): T => value;
+const copy = identity;
+const numeric: number = copy(1);
+const textual: string = copy("hello");
+const transform = function(value: number): string { return "result"; };
+const text: string = transform(1);
+const bare: (value: boolean) => boolean = value => value;
+bare(true);
+const object = { multiply(value: number): number { return value * 2; } };
+const doubled: number = object.multiply(2);

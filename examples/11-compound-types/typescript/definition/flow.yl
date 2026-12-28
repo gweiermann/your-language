@@ -1,0 +1,100 @@
+// A finite immutable state model, expressed using existing attachment queries.
+// Every statement records finite binding writes. Prefix evaluation is pure:
+// no recursive action expansion or mutable query view is required.
+import { contribute, get, lookup, find, ancestors, choose, isPresent, equal, filter, flatten, tail, contains, unique, map } from "core/query"
+import { Type, typeOf, unionType, isAssignableTo, undefinedType } from "./typing"
+import { referenceOf } from "std/references"
+
+export symbol flowSteps
+export symbol flowChange
+export symbol initialState
+export symbol branchState
+export symbol guard
+export symbol localState
+export symbol initialized
+export symbol writeOnly
+export symbol assignmentReference
+
+export operation registerSequence(owner, statements, initial = []) {
+    contribute((owner, flowSteps), statements)
+    contribute((owner, initialState), initial)
+}
+
+operation region(value) {
+    return find(ancestors(value), item => choose(isPresent(get((item, flowSteps))), item, absent))
+}
+
+operation replace(state, entry) {
+    return choose(isPresent(entry), flatten([filter(state, item => !equal(item[0], entry[0])), [entry]]), state)
+}
+
+export operation mergeState(state, changes) {
+    return choose(isPresent(changes[0]), mergeState(replace(state, changes[0]), tail(changes)), state)
+}
+
+operation before(statements, target, state) {
+    return match (isPresent(statements[0]), equal(statements[0], target)) {
+    false, _ | _, true => state,
+    _ => before(tail(statements), target, mergeState(state, get((statements[0], flowChange))))
+}
+}
+
+export operation inputOf(value) {
+    owner := region(value)
+    statements := get((owner, flowSteps))
+    target := find(ancestors(value), item => choose(contains(statements, item), item, absent))
+    return before(statements, choose(contains(statements, value), value, target), get((owner, initialState)))
+}
+
+export operation recordWrite(statement, reference, value, invalidated = absent) {
+    when isPresent(reference) || isPresent(invalidated) {
+        changes := choose(isPresent(reference), [(reference, value), ((reference, initialized), (initialized, true))], [])
+        reset := choose(isPresent(invalidated), [(invalidated, typeOf(invalidated))], [])
+        contribute((statement, flowChange), flatten([changes, reset]))
+    }
+}
+
+export operation recordDeclaration(statement, reference, value, assigned, before = []) {
+    contribute((statement, flowChange), flatten([choose(isPresent(before[0]), before, []), [(reference, value), ((reference, initialized), (initialized, assigned))]]))
+}
+
+export operation outputOf(owner) {
+    return before(get((owner, flowSteps)), absent, get((owner, initialState)))
+}
+
+export operation joinStates(left, right) {
+    references := unique(flatten([map(left, entry => entry[0]), map(right, entry => entry[0])]))
+    return map(references, ref => (ref, joinValue(choose(isPresent(lookup(left, ref)), lookup(left, ref), typeOf(ref)), choose(isPresent(lookup(right, ref)), lookup(right, ref), typeOf(ref)))))
+}
+
+operation joinValue(left, right) {
+    return choose(equal(left[0], initialized) || equal(right[0], initialized), (initialized, equal(left[1], true) && equal(right[1], true)), unionType([left, right]))
+}
+
+export operation assignedFlowType(actual, declared) {
+    candidates := choose(equal(actual[0], Type::union), actual[1], [actual])
+    compatible := filter(declared[1], member => isPresent(filter(candidates, candidate => isAssignableTo(candidate, member))[0]))
+    return choose(equal(declared[0], Type::union) && isPresent(compatible[0]), unionType(compatible), declared)
+}
+
+export operation observedType(target, reference) {
+    observed := lookup(stateAt(target), reference)
+    return choose(isPresent(observed), observed, typeOf(reference))
+}
+
+export operation stateAt(target) {
+    local := find(ancestors(target), ancestor => get((ancestor, localState)))
+    return choose(isPresent(local), local, inputOf(target))
+}
+
+export operation initializedAt(target, reference) {
+    state := lookup(stateAt(target), (reference, initialized))
+    return !isPresent(state) || equal(state[1], true) || isAssignableTo(undefinedType(), typeOf(reference))
+}
+
+export operation writeOnlyAt(target) {
+    owner := find(ancestors(target), ancestor => choose(equal(get((ancestor, writeOnly)), true), ancestor, absent))
+    direct := isPresent(referenceOf(owner)) && equal(referenceOf(owner), referenceOf(target))
+    field := isPresent(get((owner, assignmentReference))) && equal(get((owner, assignmentReference)), get((target, assignmentReference)))
+    return isPresent(owner) && (direct || field)
+}

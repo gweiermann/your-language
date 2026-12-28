@@ -1,0 +1,16 @@
+function safe(input: string | undefined): number {
+    if (input) { return input.length; }
+    return 0;
+}
+function shortCircuit(input: { value: number; } | null): number {
+    return input && input.value || 0;
+}
+function conditional(input: string | undefined): string {
+    return input ? input : "fallback";
+}
+function optional(input: { value: number; } | null): number {
+    return input?.value ?? 0;
+}
+function asserted(input: { value: number; } | null): number {
+    return input!.value;
+}

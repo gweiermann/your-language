@@ -1,0 +1,6 @@
+type Alias = Later;
+interface Derived extends Base { enabled: boolean; }
+type Later = number;
+interface Base { name: string; }
+let alias: Alias = 2;
+let derived: Derived = { name: "Ada", enabled: true };

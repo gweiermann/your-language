@@ -1,0 +1,11 @@
+type QuotedKeys = { "quoted": number; 'single': string; "0": boolean; };
+let annotated: QuotedKeys = { "quoted": 1, 'single': "value", "0": true };
+let quoted: number = annotated.quoted;
+let single: string = annotated.single;
+let numeric: boolean = annotated["0"];
+let inferred = { "quoted": 2, 'single': "text", "0": false };
+let inferredQuoted: number = inferred.quoted;
+let inferredSingle: string = inferred.single;
+let inferredNumeric: boolean = inferred["0"];
+let key: keyof QuotedKeys = "quoted";
+let numericKey: keyof QuotedKeys = "0";

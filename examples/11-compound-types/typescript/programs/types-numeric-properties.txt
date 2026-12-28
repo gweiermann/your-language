@@ -1,0 +1,8 @@
+type Numeric = { 0: string; 1: number; };
+type Quoted = { "0": string; };
+type NumericKeys = keyof Numeric;
+type QuotedKeys = keyof Quoted;
+let numericKey: NumericKeys = 0;
+let quotedKey: QuotedKeys = "0";
+let numericValue: Numeric[0] = "zero";
+let quotedValue: Quoted["0"] = "zero";

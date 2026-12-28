@@ -1,0 +1,89 @@
+import { error } from "core/diagnostics"
+import { contribute, get, choose, isPresent, map, flatten, every, equal, find, tail } from "core/query"
+import { declareName, createLexicalScope } from "std/references"
+import { separatedBy, Trailing } from "std/parser"
+import { Name, keyword } from "./lexical"
+import { TypeExpression, StructType, definition, parameterDefault, parameterConstraint, typeParameterIdentity, declareTypeName, validateTypeMerge, registerTypeParameters, registerNamedType, checkTypeCycle, checkInterfaceBases } from "./types"
+import { Type, annotateWithType, parameterType, genericType, rawTypeOf as typeOf, intersectionType, isAssignableTo } from "./typing"
+
+pattern Constraint = keyword("extends") constraintType: TypeExpression
+pattern DefaultType = "=" defaultType: TypeExpression
+
+export node TypeParameter = name: Name constraint: Constraint? default: DefaultType? {
+    semantics {
+        group Register {
+            declareTypeName(self, name)
+            contribute((self, typeParameterIdentity), true)
+            annotateWithType(self, parameterType(self))
+        }
+        when isPresent(constraint) { contribute((self, parameterConstraint), typeOf(constraint.constraintType)) }
+        when isPresent(default) { contribute((self, parameterDefault), typeOf(default.defaultType)) }
+        when isPresent(default) && isPresent(constraint) {
+            actual := typeOf(default.defaultType)
+            bound := typeOf(constraint.constraintType)
+            when !equal(actual[0], Type::parameter) && !equal(actual[0], Type::deferred) && !equal(bound[0], Type::parameter) && !equal(bound[0], Type::deferred) && !isAssignableTo(actual, bound) {
+                error("Type parameter default does not satisfy its constraint", [(default, absent)])
+            }
+        }
+    }
+}
+
+export pattern TypeParameters = "<" items: TypeParameter+ |> separatedBy(",", trailing=Trailing::optional) ">"
+
+operation defaultOrderProblem(parameters, defaultSeen = false) {
+    return choose(isPresent(parameters[0]), choose(defaultSeen && !isPresent(get((parameters[0], parameterDefault))), parameters[0], defaultOrderProblem(tail(parameters), defaultSeen || isPresent(get((parameters[0], parameterDefault))))), absent)
+}
+
+operation checkParameterDefaults(parameters) {
+    badOrder := defaultOrderProblem(parameters)
+    when isPresent(badOrder) { error("Required type parameters may not follow optional type parameters", [(badOrder, absent)]) }
+}
+
+pattern InterfaceExtends = keyword("extends") bases: TypeExpression+ |> separatedBy(",")
+
+export pattern InterfaceContents = parameters: TypeParameters? inheritance: InterfaceExtends? body: StructType {
+    semantics {
+        boundary
+        createLexicalScope(self)
+        checkParameterDefaults(choose(isPresent(parameters), parameters.items, []))
+        precedence { TypeParameter::semantics::Register > TypeExpression }
+    }
+}
+
+export node InterfaceDeclaration = keyword("interface") name: Name contents: InterfaceContents ";"? {
+    semantics {
+        group Register {
+            declareTypeName(self, name, mergeable=true)
+            registerTypeParameters(self, choose(isPresent(contents.parameters), contents.parameters.items, []))
+        }
+        parameters := choose(isPresent(contents.parameters), contents.parameters.items, [])
+        bases := choose(isPresent(contents.inheritance), map(contents.inheritance.bases, base => typeOf(base)), [])
+        contribute((self, definition), genericType(parameters, intersectionType(flatten([bases, [typeOf(contents.body)]]))))
+        registerNamedType(self)
+        checkTypeCycle(self, intersectionType(bases))
+        checkInterfaceBases(self, contents.body.fields, bases)
+        validateTypeMerge(self)
+    }
+}
+
+export pattern AliasContents = parameters: TypeParameters? "=" value: TypeExpression {
+    semantics {
+        boundary
+        createLexicalScope(self)
+        checkParameterDefaults(choose(isPresent(parameters), parameters.items, []))
+        precedence { TypeParameter::semantics::Register > TypeExpression }
+    }
+}
+
+export node TypeAliasDeclaration = keyword("type") name: Name contents: AliasContents ";" {
+    semantics {
+        group Register {
+            declareTypeName(self, name)
+            registerTypeParameters(self, choose(isPresent(contents.parameters), contents.parameters.items, []))
+        }
+        parameters := choose(isPresent(contents.parameters), contents.parameters.items, [])
+        contribute((self, definition), genericType(parameters, typeOf(contents.value)))
+        registerNamedType(self)
+        checkTypeCycle(self, typeOf(contents.value))
+    }
+}

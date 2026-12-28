@@ -1,0 +1,2 @@
+let box: { value: number; };
+box.value = 1;

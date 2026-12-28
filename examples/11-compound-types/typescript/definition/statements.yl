@@ -1,0 +1,140 @@
+import { createLexicalScope } from "std/references"
+import { contribute, get, facts, choose, isPresent, first, children, last, equal, find, ancestors } from "core/query"
+import { error } from "core/diagnostics"
+import { keyword } from "./lexical"
+import { InterfaceDeclaration, TypeAliasDeclaration, InterfaceContents, AliasContents } from "./declarations"
+import { FunctionDeclaration, FunctionBody, ReturnStatement } from "./functions"
+import { LetDeclaration } from "./binding"
+import { Expression, Assignment, CompoundAssignment, ExpressionStatement } from "./expression"
+import { registerSequence, inputOf, outputOf, joinStates, mergeState, branchState, flowChange, guard, localState } from "./flow"
+import { narrowState } from "./narrowing"
+import { ClassDeclaration } from "./classes"
+import { EnumDeclaration } from "./enums"
+import { AmbientVariableDeclaration, AmbientFunctionDeclaration } from "./ambient"
+
+export symbol terminates
+export symbol loopBoundary
+symbol loopExit
+
+operation currentState(target) {
+    return choose(isPresent(get((target, branchState))), get((target, branchState)), inputOf(target))
+}
+
+operation after(target) {
+    return mergeState(currentState(target), get((target, flowChange)))
+}
+
+export node Block = "{" statements: Statement* "}" {
+    semantics {
+        boundary
+        createLexicalScope(self)
+        registerSequence(self, statements, currentState(self))
+        contribute((self, flowChange), outputOf(self))
+        contribute((self, terminates), get((last(statements), terminates)))
+        precedence {
+            FunctionDeclaration::semantics::Register > LetDeclaration > FunctionBody
+            LetDeclaration > ForStatement
+            LetDeclaration > WhileStatement
+            LetDeclaration > DoWhileStatement
+            LetDeclaration > IfStatement
+            LetDeclaration > CompoundAssignment
+            LetDeclaration > ExpressionStatement
+            ClassDeclaration::semantics::Register > FunctionDeclaration::semantics::Register
+            EnumDeclaration::semantics::Register > FunctionDeclaration::semantics::Register
+            AmbientVariableDeclaration::semantics::Register > LetDeclaration
+            AmbientFunctionDeclaration::semantics::Register > LetDeclaration
+            InterfaceDeclaration::semantics::Register > InterfaceContents
+            InterfaceDeclaration::semantics::Register > AliasContents
+            TypeAliasDeclaration::semantics::Register > InterfaceContents
+            TypeAliasDeclaration::semantics::Register > AliasContents
+        }
+    }
+}
+
+pattern ElseClause = keyword("else") body: (IfStatement | Block)
+
+export node IfStatement = keyword("if") "(" condition: Expression ")" yes: Block alternative: ElseClause? {
+    semantics {
+        incoming := currentState(self)
+        contribute((yes, branchState), narrowState(incoming, get((condition, guard)), true))
+        contribute((alternative.body, branchState), narrowState(incoming, get((condition, guard)), false))
+        yesState := after(yes)
+        noState := choose(isPresent(alternative), after(alternative.body), narrowState(incoming, get((condition, guard)), false))
+        contribute((self, flowChange), choose(equal(get((yes, terminates)), true), noState, choose(equal(get((alternative.body, terminates)), true), yesState, joinStates(yesState, noState))))
+        contribute((self, terminates), equal(get((yes, terminates)), true) && equal(get((alternative.body, terminates)), true))
+    }
+}
+
+export node WhileStatement = keyword("while") "(" condition: Expression ")" body: Block {
+    semantics {
+        contribute((self, loopBoundary), true)
+        incoming := currentState(self)
+        contribute((body, branchState), narrowState(incoming, get((condition, guard)), true))
+        contribute((self, flowChange), joinStates(incoming, after(body)))
+    }
+}
+
+export node ForStatement = keyword("for") "(" initializer: (LetDeclaration | Assignment | CompoundAssignment | ExpressionStatement | EmptyStatement) condition: Expression? ";" increment: Expression? ")" body: Block {
+    semantics {
+        boundary
+        createLexicalScope(self)
+        contribute((self, loopBoundary), true)
+        registerSequence(self, [initializer], inputOf(self))
+        starting := outputOf(self)
+        contribute((condition, localState), starting)
+        contribute((body, branchState), narrowState(starting, get((condition, guard)), true))
+        contribute((increment, localState), after(body))
+        contribute((self, flowChange), joinStates(starting, after(body)))
+        precedence { LetDeclaration > Block }
+    }
+}
+
+export node DoWhileStatement = keyword("do") body: Block keyword("while") "(" condition: Expression ")" ";" {
+    semantics {
+        contribute((self, loopBoundary), true)
+        contribute((body, branchState), currentState(self))
+        contribute((condition, localState), after(body))
+        contribute((self, flowChange), choose(isPresent(facts((self, loopExit))[0]), joinStates(currentState(self), after(body)), after(body)))
+    }
+}
+
+node BreakStatement = kind: (keyword("break") | keyword("continue")) ";" {
+    semantics {
+        owner := find(ancestors(self), ancestor => choose(isPresent(get((ancestor, loopBoundary))), ancestor, absent))
+        when equal(get((owner, loopBoundary)), true) { contribute((owner, loopExit), self) }
+        else { error("A loop control statement requires an enclosing loop in the same function", self) }
+    }
+}
+
+node ThrowStatement = keyword("throw") value: Expression ";" {
+    semantics { contribute((self, terminates), true) }
+}
+
+node EmptyStatement = ";"
+
+export node Statement {
+    node InterfaceDeclaration
+    node TypeAliasDeclaration
+    node FunctionDeclaration
+    node ClassDeclaration
+    node EnumDeclaration
+    node AmbientVariableDeclaration
+    node AmbientFunctionDeclaration
+    node LetDeclaration
+    node IfStatement
+    node WhileStatement
+    node ForStatement
+    node DoWhileStatement
+    node BreakStatement
+    node ThrowStatement
+    node ReturnStatement
+    node Block
+    node Assignment
+    node CompoundAssignment
+    node ExpressionStatement
+    node EmptyStatement
+    semantics {
+        contribute((self, flowChange), get((first(children(self)), flowChange)))
+        contribute((self, terminates), get((first(children(self)), terminates)))
+    }
+}

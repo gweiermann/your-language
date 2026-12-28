@@ -1,0 +1,2 @@
+enum Direction { Up, Down }
+let direction: Direction = 9;

@@ -1,0 +1,2 @@
+let record: { readonly answer: number; } = { answer: 42 };
+record.answer = 43;

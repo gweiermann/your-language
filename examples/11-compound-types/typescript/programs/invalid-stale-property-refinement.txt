@@ -1,0 +1,6 @@
+function change(box: { value: number; }): void {
+    if (box.value === 1) {
+        box.value = 2;
+        const stale: 1 = box.value;
+    }
+}

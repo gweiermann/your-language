@@ -1,0 +1,15 @@
+let total = 0;
+for (let index = 0; index < 3; index++) {
+    total += index;
+}
+while (total < 10) {
+    total++;
+    if (total === 8) { continue; }
+    if (total === 9) { break; }
+}
+do { total += 1; } while (total < 10);
+let bits = 1;
+bits <<= 2;
+let large: bigint = 1n + 2n;
+let negative: -1 = -1;
+function fail(): never { throw "failed"; }

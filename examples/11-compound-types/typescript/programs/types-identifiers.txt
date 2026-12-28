@@ -1,0 +1,10 @@
+const café = 1;
+let π: number = café;
+let letπ: number = π;
+let type = "contextual";
+let readonly = "contextual";
+let object = { class: 1, default: "yes", interface: true };
+let first: number = object.class;
+let second: string = object.default;
+interface Public { readonly class: number; default: string; }
+let instance: Public = { class: 2, default: "yes" };

@@ -1,0 +1,3 @@
+function apply(value: number, callback: (item: number) => string): string { return callback(value); }
+const callbackResult: string = apply(1, item => "number");
+const contextual: (value: number) => number = value => value + 1;

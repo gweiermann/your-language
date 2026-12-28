@@ -1,0 +1,17 @@
+function add(left: number, right: number): number {
+    return left + right;
+}
+function greet(name: string = "world"): string {
+    return "Hello " + name;
+}
+function collect(...values: number[]): number[] {
+    return values;
+}
+function consume(value?: string): void { }
+const double = (value: number): number => value + value;
+const stringify = (value: number): string => { return "number"; };
+let result: number = add(double(2), 3);
+let greeting: string = greet();
+let numbers: number[] = collect(1, 2, 3);
+consume();
+consume("hello");

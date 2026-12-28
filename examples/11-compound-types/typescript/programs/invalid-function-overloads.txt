@@ -1,0 +1,4 @@
+function convert(value: number): string;
+function convert(value: string): number;
+function convert(value: number | string): number | string { return value; }
+convert(true);
