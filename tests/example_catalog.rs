@@ -4,7 +4,13 @@ use your_language::project::Project;
 #[test]
 fn every_numbered_example_is_a_complete_project_with_text_programs() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-    let projects = Project::list(&root).unwrap();
+    let projects: Vec<_> = Project::list(&root)
+        .unwrap()
+        .into_iter()
+        .filter(|project| {
+            project.config_path.parent().and_then(Path::parent) == Some(root.as_path())
+        })
+        .collect();
     assert_eq!(projects.len(), 14);
     for (index, project) in projects.iter().enumerate() {
         let directory = project.config_path.parent().unwrap();
@@ -58,7 +64,14 @@ fn every_project_has_both_numbered_and_friendly_cargo_entrypoints() {
             "Colliding Cargo example output: {name}"
         );
     }
-    for project in Project::list(&root.join("examples")).unwrap() {
+    let examples = root.join("examples");
+    for project in Project::list(&examples)
+        .unwrap()
+        .into_iter()
+        .filter(|project| {
+            project.config_path.parent().and_then(Path::parent) == Some(examples.as_path())
+        })
+    {
         let name = project
             .config_path
             .parent()
@@ -83,5 +96,29 @@ fn every_project_has_both_numbered_and_friendly_cargo_entrypoints() {
                 "{alias}"
             );
         }
+    }
+}
+
+#[test]
+fn compound_type_capstone_is_discovered_as_a_nested_project() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let project = Project::list(&root)
+        .unwrap()
+        .into_iter()
+        .find(|project| {
+            project
+                .config_path
+                .ends_with("11-compound-types/typescript/yl.json")
+        })
+        .expect("the TypeScript capstone must use the shared project discovery contract");
+    assert!(project.entry.is_file());
+    assert!(project
+        .config_path
+        .parent()
+        .unwrap()
+        .join("README.md")
+        .is_file());
+    for source in project.sources().unwrap() {
+        assert_eq!(source.extension().unwrap(), "txt");
     }
 }

@@ -1,0 +1,12 @@
+class InitializedFields {
+    readonly value: number;
+    optional?: string;
+    asserted!: number;
+    constructor(flag: boolean) {
+        if (flag) { this.value = 1; }
+        else { this.value = 2; }
+    }
+    getValue() { return this.value; }
+}
+const initializedFields = new InitializedFields(true);
+const initializedValue: number = initializedFields.getValue();

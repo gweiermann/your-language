@@ -1,0 +1,2 @@
+let value: number;
+let result = value;

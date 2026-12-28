@@ -1,0 +1,2 @@
+let input: unknown;
+let result: number = input;

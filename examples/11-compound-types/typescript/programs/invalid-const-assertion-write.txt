@@ -1,0 +1,2 @@
+const value = { count: 1 } as const;
+value.count = 2;

@@ -1,0 +1,12 @@
+type Selected = Pick<{ a: number; b: string; }, "a">;
+type MissingOmission = Omit<{ a: number; }, "missing">;
+type Keys = Record<string | number | symbol, number>;
+type Callable = (value: number) => string;
+type Result = ReturnType<Callable>;
+type Arguments = Parameters<Callable>;
+type Constructor = new (value: number) => { value: number; };
+type Instance = InstanceType<Constructor>;
+type ConstructArguments = ConstructorParameters<Constructor>;
+type EmptyPick = Pick<never, "anything">;
+type AnyReturn = ReturnType<any>;
+type NeverParameters = Parameters<never>;

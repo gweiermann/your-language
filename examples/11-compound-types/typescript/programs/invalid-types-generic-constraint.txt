@@ -1,0 +1,2 @@
+type Box<T extends string> = { value: T; };
+let box: Box<number> = { value: 2 };

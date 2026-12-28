@@ -1,0 +1,7 @@
+declare let source: string | number;
+let value: string | number = source;
+let copied: string | number = value;
+function copy(input: string | number): string | number {
+    let result: string | number = input;
+    return result;
+}

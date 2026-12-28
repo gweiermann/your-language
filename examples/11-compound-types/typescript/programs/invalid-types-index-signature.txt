@@ -1,0 +1,2 @@
+type Dictionary = { [key: string]: number; };
+let dictionary: Dictionary = { first: "one" };

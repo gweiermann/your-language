@@ -1,0 +1,2 @@
+declare function format(value: number): string;
+let formatted: string = format("wrong");

@@ -1,0 +1,2 @@
+interface Base { run: (value: number) => number; }
+interface Invalid extends Base { run: (value: 1) => number; }

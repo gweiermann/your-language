@@ -1,0 +1,707 @@
+import { error } from "core/diagnostics"
+import { children, ancestors, first, get, getEarlier, getAll, hasMultiple, every, contains, contribute, choose, isPresent, map, text, equal, length, zip, find, filter, flatten, tail, lookup } from "core/query"
+import { connectReference, createLexicalScope, enclosingScope, scope, referenceIdentity, nameSymbol } from "std/references"
+import { separatedBy, Trailing } from "std/parser"
+import { Name, IdentifierName, keyword, StringText, NumericStringText } from "./lexical"
+import { TypeParameter, TypeParameters } from "./declarations"
+import { Type, annotateWithType, rawTypeOf as typeOf, restrictWritesTo, writeRestriction, numberType, stringType, booleanType, bigintType, symbolType, nullType, undefinedType, voidType, anyType, unknownType, neverType, objectType, literalType, tupleType, tupleElementSpec, listType, unionType, intersectionType, structType, functionType, genericFunctionType, constructorType, parameterSpec, parameterType, instantiateType, genericType, isAssignableTo, isIdenticalTo, keyofType, indexedAccessType, partialType, requiredType, readonlyType, pickType, omitType, excludeType, extractType, nonNullableType, returnType, parametersType, conditionalType, recordType, mappedType, promiseType, awaitedType, instanceType, constructorParametersType, namedType, defineNamedType, namedDefinitions } from "./typing"
+import { materializeType, propertyType, parameterValue, parameterOptional, parameterRest } from "./typing"
+
+export symbol definition
+export symbol parameterDefault
+export symbol parameterConstraint
+export symbol typeDeclarations
+export symbol typeMembers
+export symbol typeParameterIdentity
+symbol declaredTypeParameters
+symbol typeMergeable
+symbol typeDeclarationScope
+symbol typeDeclarationName
+symbol memberDescriptor
+symbol memberName
+symbol memberType
+symbol methodMember
+symbol propertyKeyType
+symbol propertyKeyText
+symbol propertyNumeric
+symbol mappedModifier
+symbol readonlySyntaxTarget
+
+// PropertyName is a pattern occurrence, so its concrete child owns metadata.
+export operation propertyNameOf(name) {
+    return choose(isPresent(get((name, propertyKeyText))), get((name, propertyKeyText)), choose(isPresent(first(children(name))), propertyNameOf(first(children(name))), text(name)))
+}
+export operation propertyKeyTypeOf(name) {
+    return choose(isPresent(get((name, propertyKeyType))), get((name, propertyKeyType)), choose(isPresent(first(children(name))), propertyKeyTypeOf(first(children(name))), stringType()))
+}
+export operation propertyNumericOf(name) {
+    return choose(isPresent(get((name, propertyNumeric))), get((name, propertyNumeric)), choose(isPresent(first(children(name))), propertyNumericOf(first(children(name))), equal(propertyKeyTypeOf(name)[0], Type::number)))
+}
+
+// TypeScript has separate type and value namespaces. Keep this policy authored.
+export operation declareTypeName(target, name, registerIdentity = true, mergeable = false) {
+    contribute((enclosingScope(name), typeDeclarations, text(name)), target)
+    contribute((target, typeDeclarationScope), enclosingScope(name))
+    contribute((target, typeDeclarationName), text(name))
+    contribute((target, typeMergeable), mergeable)
+    when registerIdentity {
+        contribute((name, referenceIdentity), target)
+        contribute((target, referenceIdentity), target)
+        contribute((target, nameSymbol), text(name))
+    }
+    declarations := getAll((enclosingScope(name), typeDeclarations, text(name)))
+    when contains(["any", "unknown", "number", "bigint", "boolean", "string", "symbol", "void", "never", "object", "undefined"], text(name)) {
+        error("A type declaration cannot use a primitive type name", [(name, absent)])
+    }
+    when hasMultiple(declarations) && !every(declarations, declaration => get((declaration, typeMergeable))) {
+        error("Duplicate type declaration '${name}'", [(name, absent)])
+    }
+}
+
+operation connectTypeReference(target, name) {
+    ref := find(ancestors(name), ancestor => first(getAll((get((ancestor, scope)), typeDeclarations, text(name)))))
+    contribute((name, referenceIdentity), ref)
+    contribute((target, referenceIdentity), ref)
+    when !isPresent(ref) { error("Unknown type name '${name}'", [(name, absent)]) }
+    return ref
+}
+
+operation siblingTypeDeclarations(target) {
+    return getAll((get((target, typeDeclarationScope)), typeDeclarations, get((target, typeDeclarationName))))
+}
+
+operation mergedTemplates(templates) {
+    defaulted := find(templates, template => choose(isPresent(find(template[0], parameter => get((parameter, parameterDefault)))), template, absent))
+    firstTemplate := choose(isPresent(defaulted), defaulted, templates[0])
+    parameters := firstTemplate[0]
+    return genericType(parameters, intersectionType(map(templates, template => instantiateType(template, map(parameters, parameter => parameterType(parameter))))))
+}
+
+operation templateParameterNames(template) {
+    return map(template[0], parameter => get((parameter, typeDeclarationName)))
+}
+
+operation directFields(value) {
+    return match (value[0]) {
+    Type::struct => value[1],
+    Type::intersection => flatten(map(value[1], member => directFields(member))),
+    _ => []
+}
+}
+
+export operation validateTypeMerge(target) {
+    declarations := siblingTypeDeclarations(target)
+    when hasMultiple(declarations) && every(declarations, declaration => get((declaration, typeMergeable))) {
+        templates := map(declarations, declaration => get((declaration, definition)))
+        firstTemplate := templates[0]
+        mismatch := find(templates, template => choose(!equal(templateParameterNames(template), templateParameterNames(firstTemplate)), template, absent))
+        when isPresent(mismatch) { error("All declarations of a merged interface must have identical type parameters", [(target, absent)]) }
+        bodies := map(templates, template => instantiateType(template, map(firstTemplate[0], parameter => parameterType(parameter))))
+        fields := flatten(map(bodies, body => directFields(body)))
+        conflict := find(fields, field => find(fields, other => choose(equal(field[0], other[0]) && (!isIdenticalTo(field[1], other[1]) || !equal(field[2], other[2]) || !equal(field[3], other[3])), field, absent)))
+        when isPresent(conflict) { error("Merged interface property declarations must have identical types and modifiers", [(target, absent)]) }
+    }
+}
+
+export operation definitionOf(target) {
+    declarations := siblingTypeDeclarations(target)
+    return choose(hasMultiple(declarations) && every(declarations, declaration => get((declaration, typeMergeable))), mergedTemplates(map(declarations, declaration => get((declaration, definition)))), get((target, definition)))
+}
+
+export operation registerTypeParameters(target, parameters) {
+    contribute((target, declaredTypeParameters), parameters)
+}
+
+operation registeredParametersOf(target) {
+    declarations := siblingTypeDeclarations(target)
+    lists := map(declarations, declaration => get((declaration, declaredTypeParameters)))
+    defaulted := find(lists, parameters => choose(isPresent(find(parameters, parameter => get((parameter, parameterDefault)))), parameters, absent))
+    return choose(isPresent(defaulted), defaulted, lists[0])
+}
+
+export operation registerNamedType(target) {
+    template := definitionOf(target)
+    defineNamedType(target, template[0], template[1])
+}
+
+// Object, sequence and callable constructors guard legal recursive references.
+// Bare alias, union and intersection edges cannot recurse indefinitely.
+operation unguardedTypeCycle(value, target, preceding = []) {
+    return match (value[0]) {
+        Type::named => choose(equal(value[1][0], target), true, choose(contains(preceding, value[1][0]), false, unguardedTypeCycle(instantiateType(get((value[1][0], namedDefinitions)), value[1][1]), target, flatten([preceding, [value[1][0]]])))),
+        Type::union | Type::intersection => isPresent(find(value[1], member => choose(unguardedTypeCycle(member, target, preceding), true, absent))),
+        _ => false
+    }
+}
+
+export operation checkTypeCycle(target, body) {
+    when unguardedTypeCycle(body, target) { error("A type declaration circularly references itself without a structural boundary", [(target, absent)]) }
+}
+
+operation methodCallable(value) {
+    concrete := materializeType(value)
+    return match (concrete[0]) {
+        Type::function => concrete,
+        Type::genericFunction => instantiateType(concrete[1], map(concrete[1][0], parameter => unknownType())),
+        Type::union => find(concrete[1], member => methodCallable(member)),
+        _ => absent
+    }
+}
+
+operation extraRequiredParameters(actual, expected) {
+    return match (isPresent(actual[0]), isPresent(expected[0])) {
+        false, _ => false,
+        true, false => isPresent(find(actual, parameter => choose(!parameterOptional(parameter) && !parameterRest(parameter), true, absent))),
+        true, true => choose(parameterRest(expected[0]), false, extraRequiredParameters(tail(actual), tail(expected)))
+    }
+}
+
+operation methodParameterType(parameter) {
+    value := materializeType(parameterValue(parameter))
+    return choose(parameterRest(parameter) && equal(value[0], Type::list), value[1], value)
+}
+
+operation methodOverrideCompatible(actual, expected) {
+    left := methodCallable(actual)
+    right := methodCallable(expected)
+    expectedResult := materializeType(right[1][1])
+    return choose(isPresent(left) && isPresent(right), (equal(expectedResult[0], Type::void) || isAssignableTo(left[1][1], right[1][1])) && !extraRequiredParameters(left[1][0], right[1][0]) && every(zip(left[1][0], right[1][0]), pair => isAssignableTo(methodParameterType(pair[0]), methodParameterType(pair[1])) || isAssignableTo(methodParameterType(pair[1]), methodParameterType(pair[0]))), isAssignableTo(actual, expected))
+}
+
+operation unresolvedOverride(value) {
+    return match (value[0]) {
+        Type::parameter | Type::deferred | Type::genericFunction => true,
+        Type::named => isPresent(find(value[1][1], argument => choose(unresolvedOverride(argument), true, absent))),
+        Type::union | Type::intersection => isPresent(find(value[1], member => choose(unresolvedOverride(member), true, absent))),
+        Type::tuple => isPresent(find(value[1], element => choose(unresolvedOverride(parameterValue(element)), true, absent))),
+        Type::list | Type::promise => unresolvedOverride(value[1]),
+        Type::struct => isPresent(find(value[1], field => choose(unresolvedOverride(field[1]), true, absent))),
+        Type::function | Type::constructor => unresolvedOverride(value[1][1]) || isPresent(find(value[1][0], parameter => choose(unresolvedOverride(parameterValue(parameter)), true, absent))),
+        Type::record => unresolvedOverride(value[1][0]) || unresolvedOverride(value[1][1]),
+        _ => false
+    }
+}
+
+operation baseMemberProblem(member, bases) {
+    field := get((member, memberDescriptor))
+    actual := choose(equal(field[2], true), unionType([field[1], undefinedType()]), field[1])
+    // Bounds remain rigid parameters in the model. Defer unresolved overrides
+    // rather than reject valid constrained generic declarations.
+    return choose(isPresent(field) && !unresolvedOverride(materializeType(actual)), find(bases, base => choose(isPresent(propertyType(base, field[0])) && !choose(equal(get((member, methodMember)), true) && !equal(field[2], true), methodOverrideCompatible(actual, propertyType(base, field[0])), isAssignableTo(actual, propertyType(base, field[0]))), member, absent)), absent)
+}
+
+export operation checkInterfaceBases(target, members, bases) {
+    // Invalid inheritance already receives the circular-boundary diagnostic.
+    // Do not materialize its base properties while validating overrides.
+    when !unguardedTypeCycle(intersectionType(bases), target) {
+        problem := find(members, member => baseMemberProblem(member, bases))
+        when isPresent(problem) { error("Interface member is incompatible with its inherited declaration", [(problem, absent)]) }
+    }
+}
+
+export operation inheritType(target) {
+    annotateWithType(target, typeOf(first(children(target))))
+    restrictWritesTo(target, get((first(children(target)), writeRestriction)))
+}
+
+export operation checkUniqueFields(names) {
+    duplicate := find(names, name => choose(equal(length(filter(names, other => equal(propertyNameOf(other), propertyNameOf(name)))), length([true])), absent, name))
+    when isPresent(duplicate) {
+        matching := filter(names, name => equal(propertyNameOf(name), propertyNameOf(duplicate)))
+        error("Duplicate field name", map(matching, name => (name, "declared here")))
+    }
+}
+
+operation fillTypeArguments(parameters, supplied, resolved = [], preceding = []) {
+    return match (isPresent(parameters[0]), isPresent(supplied[0])) {
+    false, false => resolved,
+    false, true => absent,
+    true, true => fillTypeArguments(tail(parameters), tail(supplied), flatten([resolved, [supplied[0]]]), flatten([preceding, [parameters[0]]])),
+    true, false => choose(isPresent(get((parameters[0], parameterDefault))), fillTypeArguments(tail(parameters), [], flatten([resolved, [instantiateType(genericType(preceding, get((parameters[0], parameterDefault))), resolved)]]), flatten([preceding, [parameters[0]]])), absent)
+}
+}
+
+export operation resolveTypeArguments(template, supplied) {
+    return fillTypeArguments(template[0], supplied)
+}
+
+export operation applyTypeArguments(target, template, supplied) {
+    arguments := fillTypeArguments(template[0], supplied)
+    when !isPresent(arguments) {
+        error("Wrong number of type arguments", [(target, absent)])
+    }
+    else {
+        pairs := zip(template[0], arguments)
+        invalid := find(pairs, pair => choose(isPresent(get((pair[0], parameterConstraint))) && !isAssignableTo(pair[1], instantiateType(genericType(template[0], get((pair[0], parameterConstraint))), arguments)), pair, absent))
+        when isPresent(invalid) {
+            error("Type argument does not satisfy its constraint", [(target, absent)])
+        }
+        annotateWithType(target, instantiateType(template, arguments))
+    }
+}
+
+operation applyNamedTypeArguments(target, ref, supplied) {
+    parameters := registeredParametersOf(ref)
+    arguments := fillTypeArguments(parameters, supplied)
+    when !isPresent(arguments) { error("Wrong number of type arguments", [(target, absent)]) }
+    else {
+        pairs := zip(parameters, arguments)
+        invalid := find(pairs, pair => choose(isPresent(get((pair[0], parameterConstraint))) && !isAssignableTo(pair[1], instantiateType(genericType(parameters, get((pair[0], parameterConstraint))), arguments)), pair, absent))
+        when isPresent(invalid) { error("Type argument does not satisfy its constraint", [(target, absent)]) }
+        annotateWithType(target, namedType(ref, arguments))
+    }
+}
+
+node NumberType = keyword("number") { semantics { annotateWithType(self, numberType()) } }
+node StringType = keyword("string") { semantics { annotateWithType(self, stringType()) } }
+node BooleanType = keyword("boolean") { semantics { annotateWithType(self, booleanType()) } }
+node BigIntType = keyword("bigint") { semantics { annotateWithType(self, bigintType()) } }
+node SymbolType = keyword("symbol") { semantics { annotateWithType(self, symbolType()) } }
+node NullType = keyword("null") { semantics { annotateWithType(self, nullType()) } }
+node UndefinedType = keyword("undefined") { semantics { annotateWithType(self, undefinedType()) } }
+node VoidType = keyword("void") { semantics { annotateWithType(self, voidType()) } }
+node AnyType = keyword("any") { semantics { annotateWithType(self, anyType()) } }
+node UnknownType = keyword("unknown") { semantics { annotateWithType(self, unknownType()) } }
+node NeverType = keyword("never") { semantics { annotateWithType(self, neverType()) } }
+node ObjectType = keyword("object") { semantics { annotateWithType(self, objectType()) } }
+
+node NumberLiteralType = value: /-?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)/ {
+    semantics { annotateWithType(self, literalType(numberType(), text(value))) }
+}
+node BigIntLiteralType = value: /-?(?:0[xX][0-9a-fA-F]+|[0-9]+)n/ {
+    semantics { annotateWithType(self, literalType(bigintType(), text(value))) }
+}
+node StringLiteralType = value: StringText {
+    semantics { annotateWithType(self, literalType(stringType(), text(value))) }
+}
+node BooleanLiteralType = value: (keyword("true") | keyword("false")) {
+    semantics { annotateWithType(self, literalType(booleanType(), text(value))) }
+}
+
+node NamedType = name: Name {
+    semantics {
+        ref := connectTypeReference(self, name)
+        when equal(get((ref, typeParameterIdentity)), true) { annotateWithType(self, typeOf(ref)) }
+        else { applyNamedTypeArguments(self, ref, []) }
+    }
+}
+
+node GenericType = name: Name "<" arguments: TypeExpression+ |> separatedBy(",", trailing=Trailing::optional) ">" {
+    semantics {
+        ref := connectTypeReference(self, name)
+        when equal(get((ref, typeParameterIdentity)), true) { error("A type parameter does not accept type arguments", [(name, absent)]) }
+        else { applyNamedTypeArguments(self, ref, map(arguments, item => typeOf(item))) }
+    }
+}
+
+node QualifiedType = name: Name "." member: IdentifierName {
+    semantics {
+        ref := connectTypeReference(self, name)
+        selected := lookup(get((ref, typeMembers)), text(member))
+        when isPresent(selected) { annotateWithType(self, selected) }
+        else { error("Type has no member '${member}'", [(member, absent)]) }
+    }
+}
+
+node ArrayType = element: TypeExpression "[" "]" {
+    semantics {
+        contribute((self, readonlySyntaxTarget), true)
+        annotateWithType(self, listType(typeOf(element)))
+    }
+}
+node IndexedAccessType = base: TypeExpression "[" index: TypeExpression "]" {
+    semantics {
+        selected := indexedAccessType(typeOf(base), typeOf(index))
+        when isPresent(selected) { annotateWithType(self, selected) }
+        else { error("Type cannot be indexed by this key", [(index, absent)]) }
+    }
+}
+node KeyofType = keyword("keyof") value: TypeExpression {
+    semantics { annotateWithType(self, keyofType(typeOf(value))) }
+}
+pattern TypeQueryMember = "." queryMember: IdentifierName
+
+operation typePropertyPath(value, names) {
+    return choose(isPresent(names[0]), typePropertyPath(indexedAccessType(value, literalType(stringType(), text(names[0]))), tail(names)), value)
+}
+
+node TypeQuery = keyword("typeof") name: Name path: TypeQueryMember* {
+    semantics {
+        ref := connectReference(self, name)
+        annotateWithType(self, typePropertyPath(typeOf(ref), path.queryMember))
+    }
+}
+node ReadonlyType = keyword("readonly") value: TypeExpression {
+    semantics {
+        when !equal(get((value, readonlySyntaxTarget)), true) {
+            error("A readonly type modifier requires an array or tuple literal type", [(value, absent)])
+        }
+        annotateWithType(self, readonlyType(typeOf(value)))
+    }
+}
+node UnionType = left: TypeExpression "|" right: TypeExpression {
+    semantics { annotateWithType(self, unionType([typeOf(left), typeOf(right)])) }
+}
+node IntersectionType = left: TypeExpression "&" right: TypeExpression {
+    semantics { annotateWithType(self, intersectionType([typeOf(left), typeOf(right)])) }
+}
+node ConditionalType = value: TypeExpression keyword("extends") bound: TypeExpression "?" yes: TypeExpression ":" no: TypeExpression {
+    semantics { annotateWithType(self, conditionalType(typeOf(value), typeOf(bound), typeOf(yes), typeOf(no))) }
+}
+node GroupedType = "(" value: TypeExpression ")" {
+    semantics { annotateWithType(self, typeOf(value)) }
+}
+pattern TupleLabel = labelName: Name labelOptional: "?"? ":"
+
+node TupleElement = rest: "..."? label: TupleLabel? value: TypeExpression optional: "?"? {
+    semantics {
+        annotateWithType(self, tupleElementSpec(typeOf(value), isPresent(optional) || isPresent(label.labelOptional), isPresent(rest)))
+        when isPresent(rest) && !equal(typeOf(value)[0], Type::list) && !equal(typeOf(value)[0], Type::tuple) {
+            error("A rest element type must be an array type", [(value, absent)])
+        }
+        when isPresent(rest) && (isPresent(optional) || isPresent(label.labelOptional)) {
+            error("A tuple member cannot be both optional and rest", [(self, absent)])
+        }
+    }
+}
+
+node TupleType = "[" elements: TupleElement* |> separatedBy(",", trailing=Trailing::optional) "]" {
+    semantics {
+        contribute((self, readonlySyntaxTarget), true)
+        annotateWithType(self, tupleType(map(elements, item => typeOf(item))))
+        problem := tupleOrderProblem(elements)
+        when isPresent(problem) { error(problem[1], [(problem[0], absent)]) }
+    }
+}
+
+operation tupleOrderProblem(elements, optionalSeen = false, restSeen = false) {
+    current := typeOf(elements[0])
+    optional := equal(current[1], true)
+    rest := equal(current[2], true)
+    return choose(isPresent(elements[0]), choose(restSeen && rest, (elements[0], "A tuple cannot have more than one rest element"), choose(restSeen && optional, (elements[0], "An optional element cannot follow a rest element"), choose(optionalSeen && !optional && !rest, (elements[0], "A required element cannot follow an optional element"), tupleOrderProblem(tail(elements), optionalSeen || optional, restSeen || rest)))), absent)
+}
+
+node SignatureParameter = rest: "..."? name: Name optional: "?"? ":" value: TypeExpression {
+    semantics {
+        annotateWithType(self, parameterSpec(choose(isPresent(optional), unionType([typeOf(value), undefinedType()]), typeOf(value)), isPresent(optional), isPresent(rest)))
+        when isPresent(rest) && !equal(typeOf(value)[0], Type::list) && !equal(typeOf(value)[0], Type::tuple) {
+            error("A rest parameter must have an array or tuple type", [(value, absent)])
+        }
+        when isPresent(rest) && isPresent(optional) { error("A rest parameter cannot be optional", [(self, absent)]) }
+    }
+}
+
+operation signatureOrderProblem(parameters, optionalSeen = false) {
+    current := typeOf(parameters[0])
+    return choose(isPresent(parameters[0]), choose(equal(current[2], true) && isPresent(parameters[1]), (parameters[0], "A rest parameter must be last"), choose(optionalSeen && !equal(current[1], true) && !equal(current[2], true), (parameters[0], "A required parameter cannot follow an optional parameter"), signatureOrderProblem(tail(parameters), optionalSeen || equal(current[1], true)))), absent)
+}
+
+operation checkSignatureParameters(parameters) {
+    problem := signatureOrderProblem(parameters)
+    when isPresent(problem) { error(problem[1], [(problem[0], absent)]) }
+}
+
+pattern SignatureContents(separator) = genericParameters: TypeParameters? "(" parameters: SignatureParameter* |> separatedBy(",", trailing=Trailing::optional) ")" separator result: TypeExpression {
+    semantics {
+        boundary
+        createLexicalScope(self)
+        checkSignatureParameters(parameters)
+        descriptor := functionType(map(parameters, parameter => typeOf(parameter)), typeOf(result))
+        annotateWithType(self, choose(isPresent(genericParameters), genericFunctionType(genericParameters.items, descriptor), descriptor))
+        precedence { TypeParameter::semantics::Register > TypeExpression }
+    }
+}
+
+node FunctionType = contents: SignatureContents("=>") {
+    semantics { annotateWithType(self, typeOf(contents)) }
+}
+
+operation constructSignature(value) {
+    return match (value[0]) {
+    Type::genericFunction => genericFunctionType(value[1][0], constructSignature(value[1][1])),
+    _ => constructorType(value[1][0], value[1][1])
+}
+}
+
+node ConstructorType = keyword("new") contents: SignatureContents("=>") {
+    semantics { annotateWithType(self, constructSignature(typeOf(contents))) }
+}
+
+node NumericPropertyName = value: /(?:0|[1-9][0-9]*)/ {
+    semantics {
+        contribute((self, propertyKeyType), numberType())
+        contribute((self, propertyKeyText), text(value))
+    }
+}
+
+node QuotedNumericPropertyName = value: NumericStringText {
+    semantics {
+        contribute((self, propertyKeyType), stringType())
+        contribute((self, propertyKeyText), text(value))
+        contribute((self, propertyNumeric), true)
+    }
+}
+
+node QuotedPropertyName = value: StringText {
+    semantics {
+        contribute((self, propertyKeyType), stringType())
+        contribute((self, propertyKeyText), text(value))
+    }
+}
+
+export pattern PropertyName = NumericPropertyName | QuotedNumericPropertyName | IdentifierName | QuotedPropertyName
+
+node TypeField = readonly: keyword("readonly")? name: PropertyName optional: "?"? ":" value: TypeExpression (";" | ",")? {
+    semantics {
+        contribute((self, memberName), name)
+        contribute((self, memberDescriptor), (propertyNameOf(name), typeOf(value), isPresent(optional), isPresent(readonly), propertyKeyTypeOf(name), propertyNumericOf(name)))
+    }
+}
+node MethodTypeField = name: PropertyName optional: "?"? signature: SignatureContents(":") (";" | ",")? {
+    semantics {
+        contribute((self, methodMember), true)
+        contribute((self, memberName), name)
+        contribute((self, memberDescriptor), (propertyNameOf(name), typeOf(signature), isPresent(optional), false, propertyKeyTypeOf(name), propertyNumericOf(name)))
+    }
+}
+
+node IndexSignature = readonly: keyword("readonly")? "[" name: Name ":" key: TypeExpression "]" ":" value: TypeExpression (";" | ",")? {
+    semantics {
+        keyType := typeOf(key)
+        descriptor := recordType(choose(equal(keyType[0], Type::string), unionType([stringType(), numberType()]), keyType), typeOf(value))
+        contribute((self, memberType), choose(isPresent(readonly), readonlyType(descriptor), descriptor))
+        when !equal(keyType[0], Type::string) && !equal(keyType[0], Type::number) && !equal(keyType[0], Type::symbol) {
+            error("An index signature parameter must be string, number, or symbol", [(key, absent)])
+        }
+    }
+}
+
+node CallSignature = signature: SignatureContents(":") (";" | ",")? {
+    semantics { contribute((self, memberType), typeOf(signature)) }
+}
+
+export node StructType = "{" fields: (TypeField | MethodTypeField | IndexSignature | CallSignature)* "}" {
+    semantics {
+        checkUniqueFields(filter(map(fields, field => get((field, memberName))), name => isPresent(name)))
+        descriptors := filter(map(fields, field => get((field, memberDescriptor))), descriptor => isPresent(descriptor))
+        others := filter(map(fields, field => get((field, memberType))), descriptor => isPresent(descriptor))
+        own := choose(isPresent(descriptors[0]) || !isPresent(others[0]), [structType(descriptors)], [])
+        annotateWithType(self, intersectionType(flatten([own, others])))
+    }
+}
+
+node ArrayUtilityType = keyword("Array") "<" value: TypeExpression ">" {
+    semantics { annotateWithType(self, listType(typeOf(value))) }
+}
+node ReadonlyArrayUtilityType = keyword("ReadonlyArray") "<" value: TypeExpression ">" {
+    semantics { annotateWithType(self, readonlyType(listType(typeOf(value)))) }
+}
+node PartialUtilityType = keyword("Partial") "<" value: TypeExpression ">" {
+    semantics { annotateWithType(self, partialType(typeOf(value))) }
+}
+node RequiredUtilityType = keyword("Required") "<" value: TypeExpression ">" {
+    semantics { annotateWithType(self, requiredType(typeOf(value))) }
+}
+node ReadonlyUtilityType = keyword("Readonly") "<" value: TypeExpression ">" {
+    semantics { annotateWithType(self, readonlyType(typeOf(value))) }
+}
+operation utilityPropertyKey() {
+    return unionType([stringType(), numberType(), symbolType()])
+}
+
+operation utilityConstraintUnresolved(value) {
+    return match (value[0]) {
+        Type::parameter | Type::deferred => true,
+        Type::union | Type::intersection => isPresent(find(value[1], member => choose(utilityConstraintUnresolved(member), true, absent))),
+        _ => false
+    }
+}
+
+operation checkUtilityConstraint(target, actual, expected) {
+    concrete := materializeType(actual)
+    constraint := materializeType(expected)
+    when !utilityConstraintUnresolved(concrete) && !utilityConstraintUnresolved(constraint) && !isAssignableTo(concrete, constraint) {
+        error("Utility type argument does not satisfy its constraint", [(target, absent)])
+    }
+}
+
+operation utilityCallable(value, kind) {
+    concrete := materializeType(value)
+    return match (concrete[0]) {
+        Type::any | Type::never | Type::parameter | Type::deferred => true,
+        Type::genericFunction => utilityCallable(concrete[1][1], kind),
+        Type::union => every(concrete[1], member => utilityCallable(member, kind)),
+        Type::intersection => isPresent(find(concrete[1], member => choose(utilityCallable(member, kind), true, absent))),
+        _ => equal(concrete[0], kind)
+    }
+}
+
+operation checkUtilityCallable(target, value, kind) {
+    when !utilityCallable(value, kind) {
+        error("Utility type argument does not satisfy its callable constraint", [(target, absent)])
+    }
+}
+
+operation checkPickKeys(target, value, keys) {
+    concrete := materializeType(value)
+    // Primitive library members are outside this authored object's key model.
+    // Still enforce PropertyKey; preserve deferred checks for generic shapes.
+    primitive := contains([Type::number, Type::string, Type::boolean, Type::bigint, Type::symbol, Type::literal, Type::enumMember], concrete[0])
+    constraint := choose(primitive || equal(concrete[0], Type::never), utilityPropertyKey(), keyofType(concrete))
+    checkUtilityConstraint(target, keys, constraint)
+}
+
+node PickUtilityType = keyword("Pick") "<" value: TypeExpression "," keys: TypeExpression ">" {
+    semantics {
+        checkPickKeys(keys, typeOf(value), typeOf(keys))
+        annotateWithType(self, pickType(typeOf(value), typeOf(keys)))
+    }
+}
+node OmitUtilityType = keyword("Omit") "<" value: TypeExpression "," keys: TypeExpression ">" {
+    semantics {
+        checkUtilityConstraint(keys, typeOf(keys), utilityPropertyKey())
+        annotateWithType(self, omitType(typeOf(value), typeOf(keys)))
+    }
+}
+node ExcludeUtilityType = keyword("Exclude") "<" value: TypeExpression "," excluded: TypeExpression ">" {
+    semantics { annotateWithType(self, excludeType(typeOf(value), typeOf(excluded))) }
+}
+node ExtractUtilityType = keyword("Extract") "<" value: TypeExpression "," included: TypeExpression ">" {
+    semantics { annotateWithType(self, extractType(typeOf(value), typeOf(included))) }
+}
+node NonNullableUtilityType = keyword("NonNullable") "<" value: TypeExpression ">" {
+    semantics { annotateWithType(self, nonNullableType(typeOf(value))) }
+}
+node ReturnTypeUtilityType = keyword("ReturnType") "<" value: TypeExpression ">" {
+    semantics {
+        checkUtilityCallable(value, typeOf(value), Type::function)
+        annotateWithType(self, returnType(typeOf(value)))
+    }
+}
+node ParametersUtilityType = keyword("Parameters") "<" value: TypeExpression ">" {
+    semantics {
+        checkUtilityCallable(value, typeOf(value), Type::function)
+        annotateWithType(self, parametersType(typeOf(value)))
+    }
+}
+
+node RecordUtilityType = keyword("Record") "<" keys: TypeExpression "," value: TypeExpression ">" {
+    semantics {
+        checkUtilityConstraint(keys, typeOf(keys), utilityPropertyKey())
+        annotateWithType(self, recordType(typeOf(keys), typeOf(value)))
+    }
+}
+node PromiseUtilityType = keyword("Promise") "<" value: TypeExpression ">" {
+    semantics { annotateWithType(self, promiseType(typeOf(value))) }
+}
+node AwaitedUtilityType = keyword("Awaited") "<" value: TypeExpression ">" {
+    semantics { annotateWithType(self, awaitedType(typeOf(value))) }
+}
+node InstanceTypeUtilityType = keyword("InstanceType") "<" value: TypeExpression ">" {
+    semantics {
+        checkUtilityCallable(value, typeOf(value), Type::constructor)
+        annotateWithType(self, instanceType(typeOf(value)))
+    }
+}
+node ConstructorParametersUtilityType = keyword("ConstructorParameters") "<" value: TypeExpression ">" {
+    semantics {
+        checkUtilityCallable(value, typeOf(value), Type::constructor)
+        annotateWithType(self, constructorParametersType(typeOf(value)))
+    }
+}
+
+node MappedParameter = name: Name keyword("in") keys: TypeExpression {
+    semantics {
+        group Register {
+            declareTypeName(self, name)
+            contribute((self, typeParameterIdentity), true)
+            annotateWithType(self, parameterType(self))
+        }
+    }
+}
+
+node MappedReadonlyModifier = sign: ("+" | "-")? keyword("readonly") {
+    semantics { contribute((self, mappedModifier), !equal(text(sign), "-")) }
+}
+
+node MappedOptionalModifier = sign: ("+" | "-")? "?" {
+    semantics { contribute((self, mappedModifier), !equal(text(sign), "-")) }
+}
+
+pattern MappedContents = readonly: MappedReadonlyModifier? "[" parameter: MappedParameter "]" optional: MappedOptionalModifier? ":" value: TypeExpression ";"? {
+    semantics {
+        boundary
+        createLexicalScope(self)
+        precedence { MappedParameter::semantics::Register > TypeExpression }
+    }
+}
+
+node MappedType = "{" contents: MappedContents "}" {
+    semantics {
+        annotateWithType(self, mappedType(typeOf(contents.parameter.keys), contents.parameter, typeOf(contents.value), choose(isPresent(contents.optional), get((contents.optional, mappedModifier)), false), choose(isPresent(contents.readonly), get((contents.readonly, mappedModifier)), false)))
+    }
+}
+
+export node TypeExpression {
+    node ConditionalType
+    node UnionType
+    node IntersectionType
+    node ArrayType
+    node IndexedAccessType
+    node KeyofType
+    node TypeQuery
+    node ReadonlyType
+    node FunctionType
+    node ConstructorType
+    node GroupedType
+    node TupleType
+    node MappedType
+    node StructType
+    node ArrayUtilityType
+    node ReadonlyArrayUtilityType
+    node PartialUtilityType
+    node RequiredUtilityType
+    node ReadonlyUtilityType
+    node PickUtilityType
+    node OmitUtilityType
+    node ExcludeUtilityType
+    node ExtractUtilityType
+    node NonNullableUtilityType
+    node ReturnTypeUtilityType
+    node ParametersUtilityType
+    node RecordUtilityType
+    node PromiseUtilityType
+    node AwaitedUtilityType
+    node InstanceTypeUtilityType
+    node ConstructorParametersUtilityType
+    node GenericType
+    node QualifiedType
+    node NumberType
+    node StringType
+    node BooleanType
+    node BigIntType
+    node SymbolType
+    node NullType
+    node UndefinedType
+    node VoidType
+    node AnyType
+    node UnknownType
+    node NeverType
+    node ObjectType
+    node BigIntLiteralType
+    node NumberLiteralType
+    node StringLiteralType
+    node BooleanLiteralType
+    node NamedType
+    precedence {
+        ArrayType, IndexedAccessType > KeyofType, ReadonlyType > IntersectionType > UnionType > ConditionalType
+    }
+    semantics {
+        inheritType(self)
+        contribute((self, readonlySyntaxTarget), get((first(children(self)), readonlySyntaxTarget)))
+    }
+}
+
+export node Annotation = ":" value: TypeExpression {
+    semantics { annotateWithType(self, typeOf(value)) }
+}

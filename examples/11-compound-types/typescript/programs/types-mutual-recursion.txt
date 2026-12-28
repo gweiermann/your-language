@@ -1,0 +1,4 @@
+interface Left { value: number; right?: Right; }
+interface Right { value: string; left?: Left; }
+let left: Left = { value: 1, right: { value: "right", left: { value: 2 } } };
+let right: Right = { value: "right", left: { value: 3 } };

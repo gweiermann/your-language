@@ -1,0 +1,6 @@
+interface Person { name: string; }
+interface Person { age: number; }
+interface Box<T> { value: T; }
+interface Box<T> { enabled: boolean; }
+let person: Person = { name: "Ada", age: 35 };
+let box: Box<string> = { value: "yes", enabled: true };

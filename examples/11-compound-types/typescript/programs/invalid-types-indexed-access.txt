@@ -1,0 +1,2 @@
+type Person = { name: string; };
+type Missing = Person["missing"];

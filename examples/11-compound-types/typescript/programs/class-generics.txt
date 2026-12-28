@@ -1,0 +1,16 @@
+class Base { name: string = "base"; }
+class Derived extends Base { count: number = 1; }
+class Box<T> {
+    value: T;
+    constructor(value: T) { this.value = value; }
+    getValue(): T { return this.value; }
+}
+class Factory {
+    static label: string = "factory";
+    value: number = 1;
+}
+const derived: Base = new Derived();
+const box: Box<number> = new Box<number>(1);
+const number: number = box.getValue();
+const label: string = Factory.label;
+const factory: Factory = new Factory();

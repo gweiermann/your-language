@@ -1,0 +1,1 @@
+interface Circular extends Circular { value: number; }

@@ -1,0 +1,3 @@
+let value: number = -1 >>> 0;
+value >>>= 1;
+let large: bigint = 8n >> 1n;

@@ -1,0 +1,3 @@
+type Immutable = { +readonly [K in "name"]: string; };
+let immutable: Immutable = { name: "Ada" };
+immutable.name = "Grace";

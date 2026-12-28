@@ -1,0 +1,10 @@
+function complete(flag: boolean): number {
+    let result: number;
+    if (flag) { result = 1; } else { result = 2; }
+    return result;
+}
+let assigned: number;
+assigned = 1;
+let read: number = assigned;
+let absent: string | undefined;
+let maybe: string | undefined = absent;

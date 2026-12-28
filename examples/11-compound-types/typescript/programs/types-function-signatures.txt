@@ -1,0 +1,14 @@
+type Transform = (value: number) => string;
+type Result = ReturnType<Transform>;
+type Args = Parameters<(value: number, label?: string) => boolean>;
+type Callable = { (value: number): string; };
+type Service = { run(value: string): boolean; };
+let result: Result = "done";
+let args: Args = [3];
+type Created = InstanceType<new (value: number) => { value: number; }>;
+type ConstructorArgs = ConstructorParameters<new (value: number) => { value: number; }>;
+let created: Created = { value: 2 };
+let constructorArgs: ConstructorArgs = [2];
+declare const optional: (value?: number) => string;
+let missingArgument: string = optional();
+let explicitUndefined: string = optional(undefined);

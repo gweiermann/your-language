@@ -1,0 +1,6 @@
+function identity<T>(value: T): T { return value; }
+function first<T>(values: T[]): T { return values[0]; }
+const numeric: number = identity(1);
+const textual: string = identity("hello");
+const explicit: boolean = identity<boolean>(true);
+const element: number = first([1, 2, 3]);

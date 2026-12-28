@@ -1,0 +1,6 @@
+type Text = Awaited<Promise<string>>;
+type Nested = Awaited<Promise<Promise<number>>>;
+type Maybe = Awaited<Promise<string> | undefined>;
+let text: Text = "done";
+let nested: Nested = 2;
+let maybe: Maybe = undefined;

@@ -1,0 +1,3 @@
+declare let source: string | number;
+let value: string | number = source;
+let wrong: boolean = value;

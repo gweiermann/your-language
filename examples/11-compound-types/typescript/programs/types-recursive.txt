@@ -1,0 +1,7 @@
+interface Node { value: number; next?: Node; }
+type Tree<T> = { value: T; children: Tree<T>[]; };
+type Json = string | number | boolean | null | Json[] | { value: Json; };
+let node: Node = { value: 1, next: { value: 2 } };
+let tree: Tree<string> = { value: "root", children: [] };
+let json: Json = { value: [1, "yes", null] };
+let next: number = node.next!.value;

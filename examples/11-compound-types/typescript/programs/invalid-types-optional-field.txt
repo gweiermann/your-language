@@ -1,0 +1,2 @@
+type Person = { name?: string; };
+let person: Person = { name: 2 };

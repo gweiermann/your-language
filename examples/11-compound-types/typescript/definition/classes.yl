@@ -1,0 +1,332 @@
+import { error } from "core/diagnostics"
+import { contribute, get, facts, choose, isPresent, equal, map, filter, find, flatten, ancestors, first, children, text, length, lookup } from "core/query"
+import { declareName, createLexicalScope, referenceOf } from "std/references"
+import { separatedBy, Trailing } from "std/parser"
+import { notAhead } from "core/parser"
+import { Name, keyword, Whitespace, Comment } from "./lexical"
+import { Annotation, TypeExpression, PropertyName, propertyNameOf, propertyKeyTypeOf, propertyNumericOf, definition, declareTypeName, definitionOf, registerTypeParameters, registerNamedType } from "./types"
+import { TypeParameter, TypeParameters } from "./declarations"
+import { Expression } from "./expression"
+import { FunctionContents, functionParameters, parameterProperties, genericCallableType, annotateGenericCallable, enclosingFunctionBody, instantiateForInstance, functionScopeOf } from "./functions"
+import { initialized, stateAt, outputOf, writeOnlyAt, recordWrite } from "./flow"
+import { terminates } from "./statements"
+import { Type, Comparison, annotateWithType, typeOf, rawTypeOf, restrictWritesTo, anyType, unknownType, undefinedType, voidType, fieldType, structType, functionType, constructorType, genericType, namedType, defineNamedType, parameterType, unionType, intersectionType, widenType, compareTypes, isAssignableTo, reportDifference } from "./typing"
+
+symbol classInstance
+symbol memberFields
+symbol staticMember
+symbol constructorSignature
+symbol classOwner
+symbol constructorOwner
+symbol thisReceiver
+symbol constructorDeclaration
+symbol superclass
+symbol classStatics
+symbol memberReceiver
+symbol memberInitialization
+symbol classInitializations
+symbol classParameters
+symbol superInitialized
+symbol superCalls
+export symbol superCallTarget
+
+export operation classWriteReference(base, name) {
+    owner := receiverOf(base)
+    return choose(isPresent(owner), (owner, name), absent)
+}
+
+operation initialFieldState(owner, field) {
+    reference := (owner, field[0])
+    declared := fieldsForAccess(get((owner, classInstance)), field[0])[0][1]
+    return [(reference, declared), ((reference, initialized), (initialized, field[1]))]
+}
+
+export operation constructorInitialState(body) {
+    owner := get((body, constructorOwner))
+    fields := flatten(map(get((owner, classInitializations)), field => initialFieldState(owner, field)))
+    reference := (owner, superInitialized)
+    inherited := choose(isPresent(get((owner, superclass))), [(reference, voidType()), ((reference, initialized), (initialized, false))], [])
+    return choose(isPresent(owner), flatten([fields, inherited]), [])
+}
+
+operation checkSuperInitialized(owner, state, target) {
+    status := lookup(state, ((owner, superInitialized), initialized))
+    when isPresent(owner) && isPresent(get((owner, superclass))) && !equal(status[1], true) {
+        error("A derived constructor must call super() before using this or completing this path", target)
+    }
+}
+
+export operation recordSuperCall(target, callee) {
+    derived := get((callee, superCallTarget))
+    when isPresent(derived) {
+        owner := get((enclosingFunctionBody(target), constructorOwner))
+        when equal(owner, derived) && equal(get((functionScopeOf(target), constructorOwner)), owner) && isPresent(get((owner, superclass))) {
+            contribute((enclosingFunctionBody(target), superCalls), target)
+            recordWrite(target, (owner, superInitialized), voidType())
+        }
+        else { error("A super() call requires a derived constructor", target) }
+    }
+}
+
+operation uninitializedField(owner, state) {
+    return find(get((owner, classInitializations)), field => choose(!equal(lookup(state, ((owner, field[0]), initialized))[1], true), field, absent))
+}
+
+operation checkInitializedState(owner, state, target) {
+    invalid := uninitializedField(owner, state)
+    when isPresent(owner) && isPresent(invalid) { error("A class property is not definitely assigned in the constructor", invalid[2]) }
+}
+
+export operation checkConstructorReturn(target, value = absent) {
+    owner := get((enclosingFunctionBody(target), constructorOwner))
+    checkInitializedState(owner, stateAt(target), target)
+    when isPresent(owner) && isPresent(value) && equal(typeOf(value)[0], Type::void) { error("A constructor return value must be assignable to its instance type", value) }
+    when !isPresent(value) || isAssignableTo(undefinedType(), typeOf(value)) { checkSuperInitialized(owner, stateAt(target), target) }
+}
+
+export operation checkClassRead(target, base, name) {
+    owner := get((functionScopeOf(target), constructorOwner))
+    when isPresent(get((base, superCallTarget))) { checkSuperInitialized(owner, stateAt(target), target) }
+    reference := classWriteReference(base, name)
+    status := lookup(stateAt(target), (reference, initialized))
+    when isPresent(owner) && equal(reference[0], owner) && isPresent(status) && !equal(status[1], true) && !writeOnlyAt(target) {
+        error("A class property is used before being assigned", target)
+    }
+}
+
+export operation isConstructorParameter(target) {
+    return isPresent(find(ancestors(target), ancestor => get((ancestor, constructorDeclaration))))
+}
+
+operation referenceIn(target) {
+    return choose(isPresent(referenceOf(target)), referenceOf(target), choose(isPresent(first(children(target))), referenceIn(first(children(target))), absent))
+}
+
+operation constructSignature(value) {
+    return match (value[0]) {
+    Type::constructor => value,
+    Type::genericFunction => constructSignature(value[1][1]),
+    Type::intersection => find(value[1], member => constructSignature(member)),
+    _ => absent
+}
+}
+
+operation staticFieldsOf(value) {
+    return match (value[0]) {
+    Type::struct => value[1],
+    Type::intersection => flatten(map(value[1], member => staticFieldsOf(member))),
+    _ => []
+}
+}
+
+operation overrideField(field, inherited) {
+    base := filter(inherited, candidate => equal(candidate[0], field[0]))[0]
+    return choose(equal(base[6], "protected") && !equal(field[6], "private"), fieldType(field[0], field[1], field[2], field[3], field[4], field[5], field[6], base[7]), field)
+}
+
+operation mergeFields(inherited, own) {
+    return flatten([filter(inherited, field => !isPresent(find(own, replacement => choose(equal(replacement[0], field[0]), replacement, absent)))), own])
+}
+
+operation nearestClass(target) {
+    return find(ancestors(target), ancestor => get((ancestor, classOwner)))
+}
+
+export operation owningClass(target) {
+    return nearestClass(target)
+}
+
+operation fieldsForAccess(value, name) {
+    return match (value[0]) {
+    Type::struct => filter(value[1], field => equal(field[0], name)),
+    Type::intersection | Type::union => flatten(map(value[1], member => fieldsForAccess(member, name))),
+    _ => []
+}
+}
+
+operation accessibleField(target, field) {
+    return choose(equal(field[6], "private"), equal(nearestClass(target), field[7]), choose(equal(field[6], "protected"), equal(nearestClass(target), field[7]) || isPresent(find(fieldsForAccess(get((nearestClass(target), classInstance)), field[0]), inherited => choose(equal(inherited[7], field[7]), inherited, absent))), true))
+}
+
+export operation checkClassAccess(target, descriptor, name) {
+    invalid := find(fieldsForAccess(descriptor, name), field => choose(!accessibleField(target, field), field, absent))
+    when isPresent(invalid) { error("This class member is not accessible here", target) }
+}
+
+operation receiverOf(target) {
+    return choose(isPresent(get((target, thisReceiver))), get((target, thisReceiver)), choose(isPresent(first(children(target))), receiverOf(first(children(target))), absent))
+}
+
+export operation isConstructorWrite(target, base, name = absent) {
+    constructor := get((enclosingFunctionBody(target), constructorOwner))
+    fields := fieldsForAccess(get((constructor, classInstance)), name)
+    ownField := !isPresent(name) || isPresent(find(fields, field => choose(equal(field[7], constructor), field, absent)))
+    return isPresent(constructor) && equal(receiverOf(base), constructor) && ownField
+}
+
+pattern FieldInitializer = "=" initialValue: Expression
+
+node ClassField = visibility: (keyword("public") | keyword("private") | keyword("protected"))? static: keyword("static")? readonly: keyword("readonly")? fieldName: PropertyName optional: "?"? definite: "!"? annotation: Annotation? initializer: FieldInitializer? ";" {
+    semantics {
+        contribute((self, memberReceiver), (nearestClass(self), isPresent(static)))
+        parameters := get((nearestClass(self), classParameters))
+        inferred := namedType(self, map(parameters, parameter => parameterType(parameter)))
+        when !isPresent(annotation) && isPresent(initializer) {
+            defineNamedType(self, parameters, widenType(rawTypeOf(initializer.initialValue)))
+            when equal(rawTypeOf(initializer.initialValue), inferred) { error("Class field initializer refers to its own inferred type", initializer) }
+        }
+        declared := choose(isPresent(annotation), rawTypeOf(annotation), choose(isPresent(initializer), inferred, anyType()))
+        contribute((self, memberFields), [fieldType(propertyNameOf(fieldName), declared, isPresent(optional), isPresent(readonly), propertyKeyTypeOf(fieldName), propertyNumericOf(fieldName), choose(isPresent(visibility), text(visibility), "public"), nearestClass(self))])
+        contribute((self, staticMember), isPresent(static))
+        set := choose(isPresent(initializer) || isPresent(optional) || isPresent(definite), true, isAssignableTo(undefinedType(), declared))
+        contribute((self, memberInitialization), [(propertyNameOf(fieldName), set, fieldName)])
+        when isPresent(annotation) && isPresent(initializer) {
+            differences := compareTypes(typeOf(initializer.initialValue), declared, Comparison::assignable)
+            when isPresent(differences[0]) { reportDifference(differences[0], initializer.initialValue) }
+        }
+        when isPresent(optional) && isPresent(definite) { error("A class field cannot be both optional and definite", fieldName) }
+        when equal(propertyNameOf(fieldName), "constructor") { error("A class field cannot be named constructor", fieldName) }
+        when !isPresent(annotation) && !isPresent(initializer) { error("Class field implicitly has an any type", fieldName) }
+        when isPresent(definite) && !isPresent(annotation) { error("A definite class field requires a type annotation", fieldName) }
+    }
+}
+
+node ClassMethod = visibility: (keyword("public") | keyword("private") | keyword("protected"))? static: keyword("static")? methodName: PropertyName contents: FunctionContents {
+    semantics {
+        contribute((self, memberReceiver), (nearestClass(self), isPresent(static)))
+        classGenerics := get((nearestClass(self), classParameters))
+        generics := choose(isPresent(contents.generics), contents.generics.items, [])
+        returnParameters := flatten([classGenerics, generics])
+        inferred := namedType(self, map(returnParameters, parameter => parameterType(parameter)))
+        when !isPresent(contents.annotation) { defineNamedType(self, returnParameters, rawTypeOf(contents.body)) }
+        descriptor := functionType(functionParameters(contents.parameters), choose(isPresent(contents.annotation), rawTypeOf(contents.annotation), inferred))
+        contribute((self, memberFields), [fieldType(propertyNameOf(methodName), genericCallableType(choose(isPresent(contents.generics), contents.generics.items, []), descriptor), false, false, propertyKeyTypeOf(methodName), propertyNumericOf(methodName), choose(isPresent(visibility), text(visibility), "public"), nearestClass(self))])
+        contribute((self, staticMember), isPresent(static))
+    }
+}
+
+node ClassConstructor = visibility: (keyword("public") | keyword("private") | keyword("protected"))? keyword("constructor") contents: FunctionContents {
+    semantics {
+        contribute((self, memberReceiver), (nearestClass(self), false))
+        contribute((self, constructorDeclaration), self)
+        contribute((contents, constructorOwner), nearestClass(self))
+        contribute((contents.body, constructorOwner), nearestClass(self))
+        contribute((self, constructorSignature), functionParameters(contents.parameters))
+        contribute((self, memberFields), parameterProperties(contents.parameters))
+        contribute((self, memberInitialization), map(parameterProperties(contents.parameters), field => (field[0], true, self)))
+        checkInitializedState(nearestClass(self), outputOf(contents.body), contents.body)
+        when isPresent(get((nearestClass(self), superclass))) {
+            when equal(get((contents.body, terminates)), true) {
+                when !isPresent(facts((contents.body, superCalls))[0]) { error("A derived constructor must call super()", contents.body) }
+            }
+            else { checkSuperInitialized(nearestClass(self), outputOf(contents.body), contents.body) }
+        }
+        when isPresent(contents.annotation) { error("A constructor cannot have a return type annotation", contents.annotation) }
+        when isPresent(contents.generics) { error("A constructor cannot have type parameters", self) }
+        when isPresent(visibility) && !equal(text(visibility), "public") { error("Private and protected constructors are not implemented by this authored checker", visibility) }
+        returned := typeOf(contents.body)
+        when !isAssignableTo(returned, unionType([voidType(), undefinedType(), get((nearestClass(self), classInstance))])) { error("A constructor return value must be assignable to its instance type", contents.body) }
+    }
+}
+
+node ClassMember {
+    node ClassConstructor
+    node ClassMethod
+    node ClassField
+    semantics {
+        contribute((self, memberFields), get((first(children(self)), memberFields)))
+        contribute((self, staticMember), get((first(children(self)), staticMember)))
+        contribute((self, constructorSignature), get((first(children(self)), constructorSignature)))
+        contribute((self, memberInitialization), get((first(children(self)), memberInitialization)))
+    }
+}
+
+pattern ClassExtends = keyword("extends") base: TypeExpression
+pattern ClassImplements = keyword("implements") interfaces: TypeExpression+ |> separatedBy(",", trailing=Trailing::optional)
+
+pattern ClassContents = generics: TypeParameters? inheritance: ClassExtends? implementation: ClassImplements? "{" members: ClassMember* "}" {
+    semantics {
+        createLexicalScope(self)
+        contribute((self, classOwner), self)
+        contribute((self, classParameters), choose(isPresent(generics), generics.items, []))
+        rawOwn := flatten(map(filter(members, member => isPresent(get((member, memberFields))) && !equal(get((member, staticMember)), true)), member => get((member, memberFields))))
+        inherited := choose(isPresent(inheritance), typeOf(inheritance.base), structType([]))
+        baseIdentity := referenceIn(inheritance.base)
+        baseTemplate := definitionOf(baseIdentity)
+        baseConstructor := constructSignature(typeOf(baseIdentity))
+        instantiatedBase := choose(isPresent(inheritance), instantiateForInstance(baseTemplate[0], baseConstructor, baseTemplate[1], inherited), absent)
+        contribute((self, superclass), instantiatedBase)
+        inheritedFields := choose(equal(inherited[0], Type::struct), inherited[1], [])
+        ownInitialization := flatten(map(filter(members, member => isPresent(get((member, memberInitialization))) && !equal(get((member, staticMember)), true)), member => get((member, memberInitialization))))
+        inheritedInitialization := map(inheritedFields, field => (field[0], true, self))
+        contribute((self, classInitializations), mergeFields(inheritedInitialization, ownInitialization))
+        ownFields := map(rawOwn, field => overrideField(field, inheritedFields))
+        descriptor := structType(mergeFields(inheritedFields, ownFields))
+        ownStatic := flatten(map(filter(members, member => equal(get((member, staticMember)), true)), member => get((member, memberFields))))
+        inheritedStatic := choose(isPresent(inheritance), staticFieldsOf(typeOf(baseIdentity)), [])
+        staticFields := mergeFields(inheritedStatic, ownStatic)
+        contribute((self, classStatics), structType(staticFields))
+        duplicate := find(ownFields, field => choose(!equal(length(filter(ownFields, other => equal(other[0], field[0]))), length([true])), field, absent))
+        when isPresent(duplicate) { error("Duplicate class member", self) }
+        contribute((self, classInstance), descriptor)
+        annotateWithType(self, descriptor)
+        implemented := choose(isPresent(implementation), map(implementation.interfaces, interface => typeOf(interface)), [])
+        invalid := find(implemented, interface => choose(!isAssignableTo(descriptor, interface), interface, absent))
+        when isPresent(invalid) { error("Class does not implement its declared interface", implementation) }
+        when isPresent(inheritance) && !equal(inherited[0], Type::struct) { error("A class can only extend an object type with statically known members", inheritance) }
+        when isPresent(inheritance) && !isPresent(baseConstructor) { error("A class must extend a constructable value", inheritance) }
+        when isPresent(inheritance) && !isAssignableTo(descriptor, inherited) { error("A derived class has an incompatible member override", self) }
+        precedence { TypeParameter > TypeExpression
+            TypeParameter > ClassField > ClassMethod > ClassConstructor }
+    }
+}
+
+export node ClassDeclaration = keyword("class") name: Name contents: ClassContents {
+    semantics {
+        group Register {
+            declareName(self, name, reassignable=false)
+            declareTypeName(self, name, registerIdentity=false)
+            parameters := choose(isPresent(contents.generics), contents.generics.items, [])
+            registerTypeParameters(self, parameters)
+            instance := rawTypeOf(contents)
+            contribute((self, definition), genericType(parameters, instance))
+            registerNamedType(self)
+            constructors := filter(map(contents.members, member => get((member, constructorSignature))), signature => isPresent(signature))
+            base := get((contents, superclass))
+            signature := constructorType(choose(isPresent(constructors[0]), constructors[0], choose(isPresent(base), base[1][0], [])), instance)
+            staticFields := get((contents, classStatics))[1]
+            callable := genericCallableType(parameters, signature)
+            annotateWithType(self, choose(isPresent(staticFields[0]), intersectionType([callable, structType(staticFields)]), callable))
+            when isPresent(parameters[0]) { annotateGenericCallable(self, parameters, signature) }
+            when isPresent(constructors[1]) { error("Multiple constructor implementations are not allowed", self) }
+            when !isPresent(constructors[0]) {
+                invalid := find(get((contents, classInitializations)), field => choose(!field[1], field, absent))
+                when isPresent(invalid) { error("A class property has no initializer and is not definitely assigned", invalid[2]) }
+            }
+        }
+    }
+}
+
+export node SuperExpression = keyword("super") notAhead(notAhead((Whitespace | Comment)* ("(" | "." | "["))) {
+    semantics {
+        contribute((self, superCallTarget), nearestClass(self))
+        base := find(ancestors(self), ancestor => get((ancestor, superclass)))
+        when isPresent(base) { annotateWithType(self, intersectionType([functionType(base[1][0], voidType()), base[1][1]])) }
+        else { error("A super expression requires a derived class", self) }
+    }
+}
+
+export node ThisExpression = keyword("this") {
+    semantics {
+        checkSuperInitialized(get((functionScopeOf(self), constructorOwner)), stateAt(self), self)
+        contribute((self, thisReceiver), nearestClass(self))
+        member := find(ancestors(self), ancestor => get((ancestor, memberReceiver)))
+        owner := nearestClass(self)
+        descriptor := choose(equal(member[1], true), get((owner, classStatics)), get((owner, classInstance)))
+        when isPresent(descriptor) {
+            annotateWithType(self, descriptor)
+            restrictWritesTo(self, descriptor)
+        }
+        else { error("This expression has no authored class receiver", self) }
+    }
+}

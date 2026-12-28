@@ -1,0 +1,125 @@
+import { choose, equal, isPresent, map, filter, flatten, lookup, get } from "core/query"
+import { Type, typeOf, unionType, neverType, unknownType, anyType, numberType, stringType, booleanType, bigintType, symbolType, objectType, nullType, undefinedType, widenType, isAssignableTo, literalType, nonNullableType, propertyType, structType, fieldType } from "./typing"
+import { mergeState, joinStates } from "./flow"
+
+export symbol typeofReference
+export symbol propertyReference
+export enum GuardKind { typeOf equality propertyEquality hasProperty truthy and or }
+
+operation members(value) {
+    return choose(equal(value[0], Type::union), value[1], [value])
+}
+
+operation typeWord(value) {
+    return match (value) {
+    "number" => Type::number,
+    "string" => Type::string,
+    "boolean" => Type::boolean,
+    "bigint" => Type::bigint,
+    "symbol" => Type::symbol,
+    "undefined" => Type::undefined,
+    "object" => Type::object,
+    "function" => Type::function,
+    _ => absent
+}
+}
+
+operation typeForTag(tag) {
+    return match (tag) {
+    Type::number => numberType(),
+    Type::string => stringType(),
+    Type::boolean => booleanType(),
+    Type::bigint => bigintType(),
+    Type::symbol => symbolType(),
+    Type::undefined => undefinedType(),
+    Type::object => unionType([objectType(), nullType()]),
+    _ => unknownType()
+}
+}
+
+operation matchesTag(value, tag) {
+    return choose(equal(tag, Type::object), equal(value[0], Type::struct) || equal(value[0], Type::tuple) || equal(value[0], Type::list) || equal(value[0], Type::object) || equal(value[0], Type::null), equal(widenType(value)[0], tag))
+}
+
+operation narrowTypeof(value, word, positive) {
+    tag := typeWord(word)
+    return choose(isPresent(tag), choose(equal(value[0], Type::unknown) || equal(value[0], Type::any), choose(positive, typeForTag(tag), value), unionType(filter(members(value), item => equal(matchesTag(item, tag), positive)))), value)
+}
+
+operation narrowEquality(value, expected, positive) {
+    return choose(positive,
+    choose(equal(value[0], Type::unknown) || equal(value[0], Type::any), expected,
+        unionType(map(members(value), item => choose(isAssignableTo(expected, item), expected, choose(isAssignableTo(item, expected), item, neverType()))))),
+    unionType(filter(members(value), item => !isAssignableTo(item, expected))))
+}
+
+operation falsyLiteral(value) {
+    return match (value[1][0][0], value[1][1]) {
+    Type::boolean, "false" | Type::number, "0" | Type::number, "-0" | Type::bigint, "0n" | Type::string, "" => true,
+    _ => false
+}
+}
+
+export operation truthyType(value) {
+    return match (value[0]) {
+    Type::union => unionType(map(value[1], item => truthyType(item))),
+    Type::null | Type::undefined | Type::void => neverType(),
+    Type::literal => choose(falsyLiteral(value), neverType(), value),
+    Type::boolean => literalType(booleanType(), "true"),
+    _ => value
+}
+}
+
+export operation falsyType(value) {
+    return match (value[0]) {
+    Type::union => unionType(map(value[1], item => falsyType(item))),
+    Type::literal => choose(falsyLiteral(value), value, neverType()),
+    Type::boolean => literalType(booleanType(), "false"),
+    Type::number => literalType(numberType(), "0"),
+    Type::bigint => literalType(bigintType(), "0n"),
+    Type::string => literalType(stringType(), ""),
+    Type::null | Type::undefined | Type::void | Type::any | Type::unknown => value,
+    _ => neverType()
+}
+}
+
+operation narrowProperty(value, name, expected, positive) {
+    return match (value[0]) {
+    Type::union => unionType(map(value[1], member => narrowProperty(member, name, expected, positive))),
+    _ => choose(positive,
+        choose(isAssignableTo(expected, propertyType(value, name)), choose(equal(value[0], Type::struct), structType(map(value[1], field => choose(equal(field[0], name), fieldType(field[0], expected, isAssignableTo(undefinedType(), expected) && equal(field[2], true), equal(field[3], true), field[4], field[5], field[6], field[7]), field))), value), choose(isAssignableTo(propertyType(value, name), expected), value, neverType())),
+        choose(isAssignableTo(propertyType(value, name), expected), neverType(), value))
+}
+}
+
+operation optionalProperty(value, name) {
+    return equal(lookup(value[1], name), absent) || equal(filter(value[1], field => equal(field[0], name))[0][2], true)
+}
+
+operation narrowIn(value, name, positive) {
+    return match (value[0]) {
+    Type::union => unionType(filter(value[1], member => choose(positive, isPresent(propertyType(member, name)), choose(equal(member[0], Type::struct), optionalProperty(member, name), !isPresent(propertyType(member, name)))))),
+    Type::struct => choose(positive && !isPresent(propertyType(value, name)), structType(flatten([value[1], [fieldType(name, unknownType())]])), value),
+    Type::object => choose(positive, structType([fieldType(name, unknownType())]), value),
+    _ => value
+}
+}
+
+export operation narrowState(state, condition, positive) {
+    ref := condition[0]
+    current := choose(isPresent(lookup(state, ref)), lookup(state, ref), typeOf(ref))
+    selected := choose(equal(condition[3], true), !positive, positive)
+    narrowed := match (condition[1]) {
+        GuardKind::typeOf => narrowTypeof(current, condition[2], selected),
+        GuardKind::equality => narrowEquality(current, condition[2], selected),
+        GuardKind::propertyEquality => narrowProperty(current, condition[2][0], condition[2][1], selected),
+        GuardKind::hasProperty => narrowIn(current, condition[2], selected),
+        GuardKind::truthy => choose(selected, truthyType(current), falsyType(current)),
+        _ => current
+    }
+    return match (condition[1]) {
+        GuardKind::and => choose(selected, narrowState(narrowState(state, condition[2][0], true), condition[2][1], true), joinStates(narrowState(state, condition[2][0], false), narrowState(narrowState(state, condition[2][0], true), condition[2][1], false))),
+        GuardKind::or => choose(selected, joinStates(narrowState(state, condition[2][0], true), narrowState(narrowState(state, condition[2][0], false), condition[2][1], true)), narrowState(narrowState(state, condition[2][0], false), condition[2][1], false)),
+        _ => choose(isPresent(ref), mergeState(state, [(ref, narrowed)]), state)
+    }
+}

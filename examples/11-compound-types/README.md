@@ -1,5 +1,9 @@
 # Compound types
 
+For a larger authored policy, continue with the
+[TypeScript capstone](typescript/README.md). It extends this learning step in a
+separate `yl.json` project while keeping this introductory example runnable.
+
 Structural typing written in YL: tuples, lists, objects, explicit generic interfaces,
 property/index access, and assignment checks. Types are plain descriptors; this
 example does not require source-origin trees.

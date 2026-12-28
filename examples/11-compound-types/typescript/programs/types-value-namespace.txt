@@ -1,0 +1,6 @@
+type Account = { name: string; };
+const Account = "account";
+let account: Account = { name: "Ada" };
+type RuntimeAccount = typeof account;
+let copied: RuntimeAccount = { name: "Grace" };
+let accountTag: typeof Account = "account";

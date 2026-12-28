@@ -1,0 +1,17 @@
+let count: number = 42;
+const title = "hello";
+let message: string = title;
+let enabled: boolean = true;
+let missing: null = null;
+let absent: undefined = undefined;
+let optional: string | undefined = "value";
+let escaped: string = 'hello';
+let inferred = 1;
+inferred = 2;
+let numbers: number[] = [1, 2, 3];
+let pair: [number, string] = [1, "two"];
+let record: { value: number; } = { value: 1 };
+record.value = 2;
+let total: number = count + 1;
+let greeting: string = title + count;
+let selected: number | string = enabled ? count : title;

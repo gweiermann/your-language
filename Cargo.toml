@@ -116,6 +116,10 @@ name = "compound-types"
 path = "examples/11-compound-types/hosts/alias.rs"
 
 [[example]]
+name = "typescript"
+path = "examples/11-compound-types/typescript/hosts/main.rs"
+
+[[example]]
 name = "12-diagnostic-origins"
 path = "examples/12-diagnostic-origins/hosts/main.rs"
 

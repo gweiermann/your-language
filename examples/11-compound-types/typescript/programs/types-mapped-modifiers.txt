@@ -1,0 +1,8 @@
+type Source = { readonly name: string; age: number; };
+type Mutable<T> = { -readonly [K in keyof T]: T[K]; };
+type Optional<T> = { +readonly [K in keyof T]+?: T[K]; };
+type RequiredCopy<T> = { [K in keyof T]-?: T[K]; };
+let mutable: Mutable<Source> = { name: "Ada", age: 35 };
+mutable.name = "Grace";
+let optional: Optional<Source> = {};
+let required: RequiredCopy<Source> = { name: "Ada", age: 35 };

@@ -1,0 +1,1 @@
+interface Person { name: string; name: number; }

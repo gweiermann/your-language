@@ -1,0 +1,3 @@
+let index: number;
+const values: number[] = [1];
+values[index] = 2;

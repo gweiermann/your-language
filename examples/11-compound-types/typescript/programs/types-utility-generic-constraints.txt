@@ -1,0 +1,7 @@
+type Selected<T, K extends keyof T> = Pick<T, K>;
+type Keyed<K extends string | number | symbol> = Record<K, number>;
+type Omitted<T, K extends string | number | symbol> = Omit<T, K>;
+type Result<F extends (value: number) => string> = ReturnType<F>;
+type Arguments<F extends (value: number) => string> = Parameters<F>;
+type Instance<C extends new (value: number) => object> = InstanceType<C>;
+type ConstructArguments<C extends new (value: number) => object> = ConstructorParameters<C>;

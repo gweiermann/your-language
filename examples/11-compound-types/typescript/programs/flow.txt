@@ -1,0 +1,22 @@
+let value: string | number = 1;
+let first: number = value;
+value = "next";
+let second: string = value;
+
+function render(input: string | number): string {
+    if (typeof input === "string") {
+        return input;
+    } else {
+        return "number: " + input;
+    }
+}
+
+function nullable(input: string | null): string {
+    if (input !== null) {
+        return input;
+    }
+    return "missing";
+}
+
+let rendered: string = render(42);
+let fallback: string = nullable(null);

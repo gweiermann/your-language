@@ -1,0 +1,8 @@
+declare const version: string;
+declare let count: number;
+declare function identity<T>(value: T): T;
+declare function format(value: number, label?: string): string;
+let currentVersion: string = version;
+let formatted: string = format(3);
+let identified: string = identity("yes");
+count = 3;

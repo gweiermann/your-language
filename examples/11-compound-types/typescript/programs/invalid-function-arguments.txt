@@ -1,0 +1,6 @@
+function add(left: number, right: number): number { return left + right; }
+add(1);
+add(1, 2, 3);
+add("text", 2);
+function collect(...values: number[]): number[] { return values; }
+collect(1, false);

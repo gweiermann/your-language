@@ -85,6 +85,12 @@ the full mechanism-to-capstone route.
 
 ## Extend the curriculum
 
+The [TypeScript capstone](./11-compound-types/typescript/README.md) extends step
+11 with a larger authored checker and independent TypeScript differential tests.
+Run `cargo run --example typescript`; its nested `yl.json` preserves the original
+compound-types project and launchers. It remains a documented subset, not full
+TypeScript parity.
+
 Improve the existing lesson that owns a concept before adding another project.
 Each lesson should name its objective, prerequisites, locally implemented rules,
 and imported abstractions. A new numbered project needs a distinct learning

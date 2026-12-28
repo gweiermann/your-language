@@ -1,0 +1,8 @@
+interface Base { readonly value: number; label?: string; run(value: number): number; }
+interface Derived extends Base { value: 1; label: string; run(value: 1): number; }
+interface PropertyBase { run: (value: number) => number; }
+interface PropertyDerived extends PropertyBase { run: (value: number | string) => number; }
+interface VoidBase { run(): void; }
+interface VoidDerived extends VoidBase { run(): number; }
+interface StringBase { value: string; }
+interface GenericDerived<T extends string> extends StringBase { value: T; }

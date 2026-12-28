@@ -1,0 +1,2 @@
+let record = { answer: 42 };
+record.missing;

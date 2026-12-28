@@ -1,0 +1,11 @@
+class BracketBox {
+    private value: number = 1;
+    protected label: string = "box";
+    private readonly locked: number = 2;
+}
+const box = new BracketBox();
+const value: number = box["value"];
+const label: string = box["label"];
+const locked: number = box["locked"];
+box["value"] = 3;
+box["label"] = "updated";

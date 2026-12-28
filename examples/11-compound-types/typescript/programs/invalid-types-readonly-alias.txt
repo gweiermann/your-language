@@ -1,0 +1,2 @@
+type ArrayAlias = number[];
+type Invalid = readonly ArrayAlias;

@@ -1,0 +1,6 @@
+interface NumberDictionary { [key: string]: number; }
+type NamedDictionary = { label: number; [key: string]: number; };
+type Quoted = { "display-name": string; 'age': number; };
+let dictionary: NumberDictionary = { first: 1, second: 2 };
+let named: NamedDictionary = { label: 1, extra: 2 };
+let selected: NumberDictionary["first"] = 2;

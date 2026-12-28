@@ -1,0 +1,7 @@
+async function numeric(value: number): Promise<number> { return value; }
+async function nested(): Promise<number> { return await numeric(1); }
+const transform = async (value: string): Promise<string> => value;
+const anonymous = async function(): Promise<number> { return 1; };
+const promised: Promise<number> = nested();
+const text: Promise<string> = transform("hello");
+const other: Promise<number> = anonymous();

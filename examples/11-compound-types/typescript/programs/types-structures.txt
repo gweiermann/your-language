@@ -1,0 +1,13 @@
+type Pair = [number, string];
+type State = "idle" | "ready";
+interface Named { name: string; }
+interface Person extends Named { age?: number; readonly id: number; }
+type WithFlag = Named & { enabled: boolean; };
+type Dictionary<T> = { value: T; };
+type Defaulted<T = number> = { value: T; };
+let pair: Pair = [2, "two"];
+let state: State = 'idle';
+let person: Person = { name: "Ada", id: 1 };
+let flag: WithFlag = { name: "Ada", enabled: true };
+let dictionary: Dictionary<string> = { value: "ok" };
+let defaulted: Defaulted = { value: 3 };

@@ -1,0 +1,2 @@
+type Flags = { [K in "read" | "write"]: boolean; };
+let flags: Flags = { read: true };

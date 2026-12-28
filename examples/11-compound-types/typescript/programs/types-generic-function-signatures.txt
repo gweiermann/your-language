@@ -1,0 +1,9 @@
+type Identity = <T>(value: T) => T;
+declare const identity: Identity;
+let text: string = identity("yes");
+type Service = { map<T>(value: T): T; };
+declare const service: Service;
+let count: number = service.map(3);
+type Callable = { <T>(value: T): T; };
+declare const callable: Callable;
+let flag: boolean = callable(true);

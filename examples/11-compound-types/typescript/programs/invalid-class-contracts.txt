@@ -1,0 +1,7 @@
+class Person { constructor(name: string) { } }
+new Person(1);
+class Immutable { readonly value: number = 1; }
+const item = new Immutable();
+item.value = 2;
+interface RequiredValue { value: string; }
+class Missing implements RequiredValue { }

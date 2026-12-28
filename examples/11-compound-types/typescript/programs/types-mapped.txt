@@ -1,0 +1,9 @@
+type Keys = "name" | "title";
+type Names = { [K in Keys]: string; };
+type OptionalNames = { readonly [K in Keys]?: string; };
+type Counters = Record<"first" | "second", number>;
+type Dictionary = Record<string, number>;
+let names: Names = { name: "Ada", title: "Engineer" };
+let optional: OptionalNames = {};
+let counters: Counters = { first: 1, second: 2 };
+let dictionary: Dictionary = { first: 1, second: 2 };

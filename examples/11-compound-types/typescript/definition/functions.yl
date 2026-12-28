@@ -1,0 +1,602 @@
+import { error } from "core/diagnostics"
+import { ancestors, find, get, facts, contribute, choose, equal, isPresent, map, filter, flatten, length, tail, zip, lookup, last, first, children, text, every } from "core/query"
+import { declareName, createLexicalScope, referenceOf, connectReference, referenceIdentity } from "std/references"
+import { separatedBy, Trailing } from "std/parser"
+import { Name, keyword } from "./lexical"
+import { Annotation, TypeExpression, PropertyName, propertyNameOf, applyTypeArguments, parameterDefault, parameterConstraint } from "./types"
+import { TypeParameter, TypeParameters } from "./declarations"
+import { Expression, CompoundAssignment, ExpressionStatement } from "./expression"
+import { Statement, ForStatement, WhileStatement, DoWhileStatement, IfStatement, terminates, loopBoundary } from "./statements"
+import { LetDeclaration } from "./binding"
+import { registerSequence, guard, flowChange } from "./flow"
+import { GuardKind } from "./narrowing"
+import { isConstructorParameter, owningClass, constructorInitialState, checkConstructorReturn, superCallTarget, recordSuperCall } from "./classes"
+import { markVarScope } from "./bindings-policy"
+import { Type, Comparison, annotateWithType, typeOf, rawTypeOf, functionType, genericFunctionType, parameterSpec, parameterValue, parameterOptional, parameterRest, anyType, unknownType, stringType, booleanType, voidType, undefinedType, listType, structType, fieldType, unionType, intersectionType, widenType, compareTypes, isAssignableTo, reportDifference, genericType, instantiateType, propertyType, promiseType, awaitedType } from "./typing"
+
+symbol functionBody
+symbol returnValues
+symbol expectedReturn
+symbol parameterMetadata
+symbol genericSignature
+symbol defaultedParameter
+symbol optionalParameter
+symbol overloadSignatures
+symbol predicateSignature
+symbol asyncMode
+symbol asyncScope
+symbol contextualType
+symbol argumentContexts
+symbol parameterContexts
+symbol contextBoundary
+symbol parameterProperty
+
+export operation contextualize(target, expected) { contribute((target, contextualType), expected) }
+
+operation contextInArguments(contexts, ancestors) {
+    return find(contexts, context => choose(isPresent(filter(ancestors, ancestor => equal(ancestor, context[0]))[0]), (context[1]), absent))
+}
+
+operation contextualTypeOf(target) {
+    return find(ancestors(target), ancestor => choose(equal(get((ancestor, contextBoundary)), true), (absent, true), choose(isPresent(get((ancestor, contextualType))), (get((ancestor, contextualType)), true), choose(isPresent(contextInArguments(get((ancestor, argumentContexts)), ancestors(target))), (contextInArguments(get((ancestor, argumentContexts)), ancestors(target)), true), absent))))[0]
+}
+
+operation contextualSignature(value) {
+    return choose(equal(value[0], Type::function), value, choose(equal(value[0], Type::union) || equal(value[0], Type::intersection), find(value[1], member => choose(equal(member[0], Type::function), member, absent)), absent))
+}
+
+operation parameterContext(target) {
+    return lookup(find(ancestors(target), ancestor => get((ancestor, parameterContexts))), target)
+}
+
+operation asyncContext(target) {
+    return find(ancestors(target), ancestor => choose(isPresent(get((ancestor, asyncScope))), (ancestor, get((ancestor, asyncScope))), absent))[1]
+}
+
+export operation functionScopeOf(target) {
+    return find(ancestors(target), ancestor => choose(isPresent(get((ancestor, asyncScope))), ancestor, absent))
+}
+
+export operation inheritSuperMetadata(target, source) {
+    contribute((target, superCallTarget), get((source, superCallTarget)))
+}
+
+export operation inheritFunctionMetadata(target, source) {
+    template := choose(isPresent(get((source, genericSignature))), get((source, genericSignature)), get((referenceOf(source), genericSignature)))
+    contribute((target, genericSignature), template)
+    overloads := choose(isPresent(get((source, overloadSignatures))), get((source, overloadSignatures)), get((referenceOf(source), overloadSignatures)))
+    contribute((target, overloadSignatures), overloads)
+    predicate := choose(isPresent(get((source, predicateSignature))), get((source, predicateSignature)), get((referenceOf(source), predicateSignature)))
+    contribute((target, predicateSignature), predicate)
+}
+
+export operation annotateGenericCallable(target, parameters, descriptor) {
+    contribute((target, genericSignature), genericType(parameters, descriptor))
+}
+
+export operation genericCallableType(parameters, descriptor) {
+    return choose(isPresent(parameters[0]), genericFunctionType(parameters, descriptor), descriptor)
+}
+
+operation directGenericTemplate(value) {
+    return choose(equal(value[0], Type::genericFunction), value[1], choose(equal(value[0], Type::intersection), find(value[1], member => choose(equal(member[0], Type::genericFunction), member[1], absent)), absent))
+}
+
+export operation functionParameters(parameters) {
+    return parameterSpecs(parameters)
+}
+
+export operation parameterProperties(parameters) {
+    return filter(map(parameters, parameter => get((parameter, parameterProperty))), property => isPresent(property))
+}
+
+operation bodyOf(target) {
+    return find(ancestors(target), ancestor => get((ancestor, functionBody)))
+}
+
+export operation enclosingFunctionBody(target) {
+    return bodyOf(target)
+}
+
+operation checkValue(actual, expected, target) {
+    differences := compareTypes(actual, expected, Comparison::assignable)
+    when isPresent(differences[0]) { reportDifference(differences[0], target) }
+}
+
+pattern ParameterInitializer = "=" initialValue: Expression
+
+node PredicateReturnAnnotation = ":" parameterName: Name keyword("is") expected: TypeExpression {
+    semantics {
+        ref := connectReference(self, parameterName)
+        annotateWithType(self, booleanType())
+        contribute((self, predicateSignature), (text(parameterName), rawTypeOf(expected)))
+        when !isAssignableTo(typeOf(expected), typeOf(ref)) { error("A type predicate's type must be assignable to its parameter's type", expected) }
+    }
+}
+
+node ReturnAnnotation {
+    node PredicateReturnAnnotation
+    node Annotation
+    semantics {
+        annotateWithType(self, rawTypeOf(first(children(self))))
+        contribute((self, predicateSignature), get((first(children(self)), predicateSignature)))
+    }
+}
+
+operation publicReturnType(body, annotation, asynchronous) {
+    return choose(isPresent(annotation), rawTypeOf(annotation), choose(asynchronous, promiseType(awaitedType(typeOf(body))), typeOf(body)))
+}
+
+operation registerPredicate(target, names, annotation, parameters) {
+    predicate := get((annotation, predicateSignature))
+    when isPresent(predicate) {
+        contribute((target, predicateSignature), (map(names, name => text(name)), predicate[0], genericType(parameters, predicate[1])))
+        when !isPresent(filter(names, name => equal(text(name), predicate[0]))[0]) { error("A type predicate must refer to a parameter of this function", annotation) }
+    }
+}
+
+node Parameter = visibility: (keyword("public") | keyword("private") | keyword("protected"))? readonly: keyword("readonly")? rest: "..."? name: Name optional: "?"? annotation: Annotation? initializer: ParameterInitializer? {
+    semantics {
+        declareName(self, name)
+        context := parameterContext(self)
+        declared := choose(isPresent(annotation), rawTypeOf(annotation), choose(isPresent(initializer), widenType(typeOf(initializer.initialValue)), choose(isPresent(context), context, anyType())))
+        when !isPresent(annotation) && !isPresent(initializer) && !isPresent(context) { error("Parameter implicitly has an any type", name) }
+        annotateWithType(self, choose(isPresent(optional), unionType([declared, undefinedType()]), declared))
+        contribute((self, parameterMetadata), parameterSpec(choose(isPresent(optional) || isPresent(initializer), unionType([declared, undefinedType()]), declared), isPresent(optional) || isPresent(initializer), isPresent(rest)))
+        contribute((self, defaultedParameter), isPresent(initializer))
+        contribute((self, optionalParameter), isPresent(optional))
+        when isPresent(visibility) || isPresent(readonly) {
+            contribute((self, parameterProperty), fieldType(text(name), declared, isPresent(optional), isPresent(readonly), stringType(), false, choose(isPresent(visibility), text(visibility), "public"), owningClass(self)))
+            when !isConstructorParameter(self) { error("A parameter property is only allowed in a constructor implementation", name) }
+            when isPresent(rest) { error("A parameter property cannot be a rest parameter", name) }
+        }
+        when isPresent(initializer) { checkValue(typeOf(initializer.initialValue), declared, initializer.initialValue) }
+        when isPresent(optional) && isPresent(initializer) { error("A parameter cannot have both a question mark and an initializer", name) }
+        when isPresent(rest) && !equal(declared[0], Type::list) && !equal(declared[0], Type::tuple) { error("A rest parameter must have an array or tuple type", name) }
+        when isPresent(rest) && (isPresent(optional) || isPresent(initializer)) { error("A rest parameter cannot be optional or have an initializer", name) }
+    }
+}
+
+export node ReturnStatement = keyword("return") value: Expression? ";" {
+    semantics {
+        contribute((self, flowChange), get((value, flowChange)))
+        checkConstructorReturn(self, value)
+        contribute((self, terminates), true)
+        body := bodyOf(self)
+        actual := choose(isPresent(value), typeOf(value), voidType())
+        result := choose(equal(asyncContext(self), true), awaitedType(actual), actual)
+        when isPresent(body) {
+            contribute((body, returnValues), result)
+            expected := get((body, expectedReturn))
+            when isPresent(expected) { checkValue(result, expected, self) }
+        }
+        else { error("A return statement can only be used within a function body", self) }
+    }
+}
+
+export node FunctionBody = "{" statements: Statement* "}" {
+    semantics {
+        boundary
+        contribute((self, loopBoundary), false)
+        registerSequence(self, statements, constructorInitialState(self))
+        contribute((self, functionBody), self)
+        results := facts((self, returnValues))
+        contribute((self, terminates), equal(get((last(statements), terminates)), true))
+        annotateWithType(self, inferredBodyReturn(results, equal(get((last(statements), terminates)), true)))
+        expected := get((self, expectedReturn))
+        when isPresent(expected) && !equal(expected[0], Type::void) && !isAssignableTo(undefinedType(), expected) && !equal(get((last(statements), terminates)), true) {
+            error("Function lacks an ending return statement", self)
+        }
+        precedence {
+            Parameter > LetDeclaration > ReturnStatement
+            LetDeclaration > ForStatement
+            LetDeclaration > WhileStatement
+            LetDeclaration > DoWhileStatement
+            LetDeclaration > IfStatement
+            LetDeclaration > CompoundAssignment
+            LetDeclaration > ExpressionStatement
+        }
+    }
+}
+
+operation inferredBodyReturn(results, terminated) {
+    values := map(results, result => choose(equal(result[0], Type::void), undefinedType(), result))
+    reachableEnd := choose(terminated, [], [undefinedType()])
+    return choose(!isPresent(results[0]) || every(results, result => equal(result[0], Type::void)), voidType(), widenType(unionType(flatten([values, reachableEnd]))))
+}
+
+operation parameterOrderProblem(parameters) {
+    return match (isPresent(parameters[0])) {
+    false => absent,
+    true => choose(equal(get((parameters[0], parameterMetadata))[2], true) && isPresent(parameters[1]), (parameters[0], "A rest parameter must be last in a parameter list"), choose(equal(get((parameters[0], optionalParameter)), true) && isPresent(filter(tail(parameters), parameter => !get((parameter, parameterMetadata))[1])[0]), (parameters[0], "A required parameter cannot follow an optional parameter"), parameterOrderProblem(tail(parameters))))
+}
+}
+
+operation parameterSpecs(parameters) {
+    return match (isPresent(parameters[0])) {
+    false => [],
+    true => flatten([[parameterSpec(get((parameters[0], parameterMetadata))[0], get((parameters[0], parameterMetadata))[1] && !(equal(get((parameters[0], defaultedParameter)), true) && isPresent(filter(tail(parameters), parameter => !get((parameter, parameterMetadata))[1] && !get((parameter, parameterMetadata))[2])[0])), get((parameters[0], parameterMetadata))[2])], parameterSpecs(tail(parameters))])
+}
+}
+
+operation checkParameterOrder(parameters) {
+    problem := parameterOrderProblem(parameters)
+    when isPresent(problem) { error(problem[1], problem[0]) }
+}
+export pattern FunctionContents = generics: TypeParameters? "(" parameters: Parameter* |> separatedBy(",", trailing=Trailing::optional) ")" annotation: ReturnAnnotation? body: FunctionBody {
+    semantics {
+        createLexicalScope(self)
+        markVarScope(self)
+        context := contextualSignature(contextualTypeOf(self))
+        contribute((self, parameterContexts), choose(isPresent(context), zip(parameters, map(context[1][0], parameter => parameterValue(parameter))), []))
+        contribute((self, contextBoundary), true)
+        checkParameterOrder(parameters)
+        asynchronous := equal(get((self, asyncMode)), true)
+        contribute((self, asyncScope), asynchronous)
+        when isPresent(annotation) { contribute((body, expectedReturn), choose(asynchronous, awaitedType(typeOf(annotation)), typeOf(annotation))) }
+        precedence { TypeParameter > Parameter > FunctionBody }
+    }
+}
+
+export pattern OverloadContents = generics: TypeParameters? "(" parameters: Parameter* |> separatedBy(",", trailing=Trailing::optional) ")" annotation: ReturnAnnotation? {
+    semantics {
+        createLexicalScope(self)
+        contribute((self, parameterContexts), [])
+        contribute((self, contextBoundary), true)
+        checkParameterOrder(parameters)
+        annotateWithType(self, functionType(parameterSpecs(parameters), choose(isPresent(annotation), typeOf(annotation), anyType())))
+        precedence { TypeParameter > Parameter }
+    }
+}
+
+node FunctionOverload = keyword("function") overloadName: Name signature: OverloadContents ";" {
+    semantics {
+        parameters := choose(isPresent(signature.generics), signature.generics.items, [])
+        annotateWithType(self, genericCallableType(parameters, typeOf(signature)))
+        contribute((self, genericSignature), genericType(parameters, typeOf(signature)))
+    }
+}
+
+operation eraseSignature(template) {
+    return instantiateType(template, map(template[0], parameter => anyType()))
+}
+
+operation compatibleImplementation(signature, implementation) {
+    return !isPresent(filter(zip(signature[1][0], implementation[1][0]), pair => !isAssignableTo(parameterValue(pair[0]), parameterValue(pair[1])) && !isAssignableTo(parameterValue(pair[1]), parameterValue(pair[0])))[0]) && (isAssignableTo(signature[1][1], implementation[1][1]) || isAssignableTo(implementation[1][1], signature[1][1])) && !isPresent(filter(tailRequired(implementation[1][0], signature[1][0]), parameter => !parameterOptional(parameter) && !parameterRest(parameter))[0])
+}
+
+operation tailRequired(implementation, signature) {
+    return match (isPresent(signature[0])) {
+    false => implementation,
+    true => tailRequired(tail(implementation), tail(signature))
+}
+}
+
+export node FunctionDeclaration = overloads: FunctionOverload* asynchronous: keyword("async")? keyword("function") name: Name contents: FunctionContents {
+    semantics {
+        group Register {
+            declareName(self, name, reassignable=false)
+            contribute((contents, asyncMode), isPresent(asynchronous))
+            result := publicReturnType(contents.body, contents.annotation, isPresent(asynchronous))
+            descriptor := functionType(parameterSpecs(contents.parameters), result)
+            registerPredicate(self, contents.parameters.name, contents.annotation, choose(isPresent(contents.generics), contents.generics.items, []))
+            when isPresent(asynchronous) && isPresent(contents.annotation) && !equal(typeOf(contents.annotation)[0], Type::promise) { error("An async function must have a Promise return type", contents.annotation) }
+            annotateWithType(self, choose(isPresent(overloads[0]), intersectionType(map(overloads, overload => typeOf(overload))), genericCallableType(choose(isPresent(contents.generics), contents.generics.items, []), descriptor)))
+            when isPresent(overloads[0]) {
+                contribute((self, overloadSignatures), map(overloads, overload => get((overload, genericSignature))))
+                mismatch := find(overloads.overloadName, overloadName => choose(!equal(text(overloadName), text(name)), overloadName, absent))
+                when isPresent(mismatch) { error("Overload signatures must have the same name as their implementation", mismatch) }
+                implementation := eraseSignature(genericType(choose(isPresent(contents.generics), contents.generics.items, []), descriptor))
+                incompatible := find(overloads, overload => choose(!compatibleImplementation(eraseSignature(get((overload, genericSignature))), implementation), overload, absent))
+                when isPresent(incompatible) { error("Overload signature is not compatible with its implementation", incompatible) }
+            }
+            else {
+                when isPresent(contents.generics) { contribute((self, genericSignature), genericType(contents.generics.items, descriptor)) }
+            }
+        }
+    }
+}
+
+pattern ArrowContents = asynchronous: keyword("async")? generics: TypeParameters? "(" parameters: Parameter* |> separatedBy(",", trailing=Trailing::optional) ")" annotation: ReturnAnnotation? "=>" body: (FunctionBody | Expression) {
+    semantics {
+        boundary
+        createLexicalScope(self)
+        markVarScope(self)
+        context := contextualSignature(contextualTypeOf(self))
+        contribute((self, parameterContexts), choose(isPresent(context), zip(parameters, map(context[1][0], parameter => parameterValue(parameter))), []))
+        contribute((self, contextBoundary), true)
+        contribute((self, asyncScope), isPresent(asynchronous))
+        checkParameterOrder(parameters)
+        when isPresent(annotation) {
+            expected := choose(isPresent(asynchronous), awaitedType(typeOf(annotation)), typeOf(annotation))
+            contribute((body, expectedReturn), expected)
+            checkValue(choose(isPresent(asynchronous), awaitedType(typeOf(body)), typeOf(body)), expected, body)
+        }
+        descriptor := functionType(parameterSpecs(parameters), choose(isPresent(annotation), typeOf(annotation), choose(isPresent(asynchronous), promiseType(awaitedType(widenType(typeOf(body)))), widenType(typeOf(body)))))
+        annotateWithType(self, genericCallableType(choose(isPresent(generics), generics.items, []), descriptor))
+        registerPredicate(self, parameters.name, annotation, choose(isPresent(generics), generics.items, []))
+        when isPresent(asynchronous) && isPresent(annotation) && !equal(typeOf(annotation)[0], Type::promise) { error("An async function must have a Promise return type", annotation) }
+        when isPresent(generics) { contribute((self, genericSignature), genericType(generics.items, descriptor)) }
+        precedence {
+            TypeParameter > Parameter > FunctionBody
+            TypeParameter > Parameter > Expression
+        }
+    }
+}
+
+node ParenthesizedArrow = contents: ArrowContents {
+    semantics {
+        annotateWithType(self, typeOf(contents))
+        inheritFunctionMetadata(self, contents)
+    }
+}
+
+node BareArrowParameter = name: Name {
+    semantics {
+        declareName(self, name)
+        context := parameterContext(self)
+        annotateWithType(self, choose(isPresent(context), context, anyType()))
+        when !isPresent(context) { error("Parameter implicitly has an any type", name) }
+    }
+}
+
+pattern BareArrowContents = asynchronous: keyword("async")? parameter: BareArrowParameter "=>" body: (FunctionBody | Expression) {
+    semantics {
+        boundary
+        createLexicalScope(self)
+        markVarScope(self)
+        context := contextualSignature(contextualTypeOf(self))
+        contribute((self, parameterContexts), choose(isPresent(context), zip([parameter], map(context[1][0], item => parameterValue(item))), []))
+        contribute((self, contextBoundary), true)
+        contribute((self, asyncScope), isPresent(asynchronous))
+        annotateWithType(self, functionType([parameterSpec(typeOf(parameter))], choose(isPresent(asynchronous), promiseType(awaitedType(widenType(typeOf(body)))), widenType(typeOf(body)))))
+        precedence { BareArrowParameter > FunctionBody
+            BareArrowParameter > Expression }
+    }
+}
+
+node BareArrow = contents: BareArrowContents {
+    semantics { annotateWithType(self, typeOf(contents)) }
+}
+
+export node ArrowFunction {
+    node ParenthesizedArrow
+    node BareArrow
+    semantics {
+        annotateWithType(self, typeOf(first(children(self))))
+        inheritFunctionMetadata(self, first(children(self)))
+    }
+}
+
+pattern FunctionExpressionContents = name: Name? signature: FunctionContents {
+    semantics {
+        createLexicalScope(self)
+        asynchronous := equal(get((self, asyncMode)), true)
+        contribute((signature, asyncMode), asynchronous)
+        descriptor := functionType(parameterSpecs(signature.parameters), publicReturnType(signature.body, signature.annotation, asynchronous))
+        when isPresent(name) { declareName(self, name, reassignable=false) }
+        annotateWithType(self, genericCallableType(choose(isPresent(signature.generics), signature.generics.items, []), descriptor))
+        when isPresent(signature.generics) { contribute((self, genericSignature), genericType(signature.generics.items, descriptor)) }
+        registerPredicate(self, signature.parameters.name, signature.annotation, choose(isPresent(signature.generics), signature.generics.items, []))
+        when asynchronous && isPresent(signature.annotation) && !equal(typeOf(signature.annotation)[0], Type::promise) { error("An async function must have a Promise return type", signature.annotation) }
+    }
+}
+
+export node FunctionExpression = asynchronous: keyword("async")? keyword("function") contents: FunctionExpressionContents {
+    semantics {
+        contribute((contents, asyncMode), isPresent(asynchronous))
+        annotateWithType(self, typeOf(contents))
+        inheritFunctionMetadata(self, contents)
+    }
+}
+
+export node ObjectMethod = methodName: PropertyName contents: FunctionContents {
+    semantics {
+        descriptor := functionType(parameterSpecs(contents.parameters), choose(isPresent(contents.annotation), typeOf(contents.annotation), typeOf(contents.body)))
+        annotateWithType(self, structType([fieldType(propertyNameOf(methodName), genericCallableType(choose(isPresent(contents.generics), contents.generics.items, []), descriptor))]))
+    }
+}
+
+operation inferenceCandidates(parameter, formal, actual) {
+    return match (formal[0], actual[0]) {
+    Type::parameter, _ => choose(equal(formal[1], parameter), [actual], []),
+    Type::list, Type::list => inferenceCandidates(parameter, formal[1], widenType(actual[1])),
+    Type::list, Type::tuple => flatten(map(actual[1], item => inferenceCandidates(parameter, formal[1], widenType(item)))),
+    Type::tuple, Type::tuple => flatten(map(zip(formal[1], actual[1]), pair => inferenceCandidates(parameter, parameterValue(pair[0]), widenType(parameterValue(pair[1]))))),
+    Type::struct, Type::struct => flatten(map(formal[1], field => inferenceCandidates(parameter, field[1], widenType(filter(actual[1], actualField => equal(actualField[0], field[0]))[0][1])))),
+    Type::union, _ | Type::intersection, _ => flatten(map(formal[1], member => inferenceCandidates(parameter, member, actual))),
+    Type::function, Type::function => flatten([inferenceCandidates(parameter, formal[1][1], actual[1][1]), flatten(map(zip(formal[1][0], actual[1][0]), pair => inferenceCandidates(parameter, parameterValue(pair[0]), parameterValue(pair[1]))))]),
+    _ => []
+}
+}
+
+export operation instantiateForInstance(parameters, body, formal, actual) {
+    return instantiateType(genericType(parameters, body), map(parameters, parameter => choose(isPresent(inferenceCandidates(parameter, formal, actual)[0]), inferenceCandidates(parameter, formal, actual)[0], unknownType())))
+}
+
+operation inferFromParameters(parameter, parameters, arguments) {
+    return match (isPresent(parameters[0]), isPresent(arguments[0])) {
+    true, true => choose(equal(parameters[0][2], true) && equal(parameters[0][0][0], Type::list), flatten(map(arguments, argument => inferenceCandidates(parameter, parameters[0][0][1], widenType(typeOf(argument))))), flatten([inferenceCandidates(parameter, parameters[0][0], typeOf(arguments[0])), inferFromParameters(parameter, tail(parameters), tail(arguments))])),
+    _ => []
+}
+}
+
+operation functionalParameter(value) {
+    return choose(equal(value[0], Type::union) || equal(value[0], Type::intersection), isPresent(filter(value[1], member => functionalParameter(member))[0]), equal(value[0], Type::function) || equal(value[0], Type::genericFunction))
+}
+
+operation inferContextCandidates(parameter, parameters, arguments) {
+    return match (isPresent(parameters[0]), isPresent(arguments[0])) {
+    true, true => choose(functionalParameter(parameters[0][0]), inferContextCandidates(parameter, tail(parameters), tail(arguments)), choose(equal(parameters[0][2], true) && equal(parameters[0][0][0], Type::list), flatten(map(arguments, argument => inferenceCandidates(parameter, parameters[0][0][1], widenType(typeOf(argument))))), flatten([inferenceCandidates(parameter, parameters[0][0], typeOf(arguments[0])), inferContextCandidates(parameter, tail(parameters), tail(arguments))]))),
+    _ => []
+}
+}
+
+operation inferContextArgument(parameter, parameters, arguments) {
+    candidates := inferContextCandidates(parameter, parameters, arguments)
+    fallback := choose(isPresent(get((parameter, parameterDefault))), get((parameter, parameterDefault)), choose(isPresent(get((parameter, parameterConstraint))), get((parameter, parameterConstraint)), unknownType()))
+    return choose(isPresent(candidates[0]), candidates[0], fallback)
+}
+
+operation inferArgument(parameter, parameters, arguments) {
+    candidates := inferFromParameters(parameter, parameters, arguments)
+    fallback := choose(isPresent(get((parameter, parameterDefault))), get((parameter, parameterDefault)), choose(isPresent(get((parameter, parameterConstraint))), get((parameter, parameterConstraint)), unknownType()))
+    return choose(isPresent(candidates[0]), candidates[0], fallback)
+}
+
+operation inferArguments(template, arguments, explicit) {
+    return choose(isPresent(explicit), explicit, map(template[0], parameter => inferArgument(parameter, template[1][1][0], arguments)))
+}
+
+operation instantiatedSignature(template, arguments, explicit) {
+    return instantiateType(template, inferArguments(template, arguments, explicit))
+}
+
+operation resolveOverload(templates, arguments, explicit, target) {
+    return find(templates, template => choose(isPresent(instantiatedSignature(template, arguments, explicit)) && !isPresent(argumentProblem(instantiatedSignature(template, arguments, explicit)[1][0], arguments, target)), template, absent))
+}
+
+operation callableType(value, arguments, target) {
+    return choose(equal(value[0], Type::intersection), choose(isPresent(find(value[1], member => choose(equal(member[0], Type::function) && !isPresent(argumentProblem(member[1][0], arguments, target)), member, absent))), find(value[1], member => choose(equal(member[0], Type::function) && !isPresent(argumentProblem(member[1][0], arguments, target)), member, absent)), find(value[1], member => choose(equal(member[0], Type::function), member, absent))), value)
+}
+
+pattern CallTypeArguments = "<" items: TypeExpression+ |> separatedBy(",", trailing=Trailing::optional) ">"
+
+operation argumentTypeProblem(argument, expected) {
+    differences := compareTypes(typeOf(argument), expected, Comparison::assignable)
+    return choose(isPresent(differences[0]), (argument, differences[0], true), absent)
+}
+
+operation argumentProblem(parameters, arguments, target) {
+    return match (isPresent(parameters[0]), isPresent(arguments[0])) {
+    false, false => absent,
+    false, true => (target, "Wrong number of arguments: too many arguments", false),
+    true, false => choose(equal(parameters[0][2], true) && equal(parameters[0][0][0], Type::tuple), argumentProblem(tupleParameters(parameters[0][0][1]), [], target), choose(getOptional(parameters[0]), argumentProblem(tail(parameters), [], target), (target, "Wrong number of arguments: missing required argument", false))),
+    true, true => choose(equal(parameters[0][2], true), choose(equal(parameters[0][0][0], Type::tuple), argumentProblem(tupleParameters(parameters[0][0][1]), arguments, target), restProblem(arguments, choose(equal(parameters[0][0][0], Type::list), parameters[0][0][1], anyType()))), choose(isPresent(argumentTypeProblem(arguments[0], parameters[0][0])), argumentTypeProblem(arguments[0], parameters[0][0]), argumentProblem(tail(parameters), tail(arguments), target)))
+}
+}
+
+operation tupleParameters(elements) {
+    return map(elements, element => parameterSpec(choose(parameterOptional(element), unionType([parameterValue(element), undefinedType()]), parameterValue(element)), parameterOptional(element), parameterRest(element)))
+}
+
+operation predicateArgument(names, arguments, selected) {
+    return match (isPresent(names[0]), isPresent(arguments[0])) {
+    true, true => choose(equal(names[0], selected), arguments[0], predicateArgument(tail(names), tail(arguments), selected)),
+    _ => absent
+}
+}
+
+operation getOptional(parameter) {
+    return equal(parameter[1], true) || equal(parameter[2], true)
+}
+
+operation restProblem(arguments, element) {
+    return match (isPresent(arguments[0])) {
+    false => absent,
+    true => choose(isPresent(argumentTypeProblem(arguments[0], element)), argumentTypeProblem(arguments[0], element), restProblem(tail(arguments), element))
+}
+}
+
+operation checkArguments(parameters, arguments, target) {
+    problem := argumentProblem(parameters, arguments, target)
+    when isPresent(problem) {
+        when equal(problem[2], true) { reportDifference(problem[1], problem[0]) }
+        else { error(problem[1], problem[0]) }
+    }
+}
+export node CallExpression = callee: Expression typeArguments: CallTypeArguments? "(" arguments: Expression* |> separatedBy(",", trailing=Trailing::optional) ")" {
+    semantics {
+        recordSuperCall(self, callee)
+        overloads := choose(isPresent(get((callee, overloadSignatures))), get((callee, overloadSignatures)), get((referenceOf(callee), overloadSignatures)))
+        selected := choose(isPresent(overloads), resolveOverload(overloads, arguments, choose(isPresent(typeArguments), map(typeArguments.items, item => typeOf(item)), absent), self), absent)
+        direct := directGenericTemplate(typeOf(callee))
+        template := choose(isPresent(overloads), selected, choose(isPresent(direct), direct, choose(isPresent(get((callee, genericSignature))), get((callee, genericSignature)), get((referenceOf(callee), genericSignature)))))
+        supplied := choose(isPresent(typeArguments), map(typeArguments.items, item => typeOf(item)), choose(isPresent(template), map(template[0], parameter => inferArgument(parameter, template[1][1][0], arguments)), []))
+        descriptor := choose(isPresent(template), instantiateType(template, supplied), callableType(typeOf(callee), arguments, self))
+        contextTemplate := choose(isPresent(overloads), overloads[0], template)
+        contextArguments := choose(isPresent(typeArguments), map(typeArguments.items, item => typeOf(item)), map(contextTemplate[0], parameter => inferContextArgument(parameter, contextTemplate[1][1][0], arguments)))
+        contextDescriptor := choose(isPresent(contextTemplate), instantiateType(contextTemplate, contextArguments), callableType(typeOf(callee), [], self))
+        contribute((self, argumentContexts), choose(equal(contextDescriptor[0], Type::function), zip(arguments, map(contextDescriptor[1][0], parameter => parameterValue(parameter))), []))
+        predicate := choose(isPresent(get((callee, predicateSignature))), get((callee, predicateSignature)), get((referenceOf(callee), predicateSignature)))
+        narrowed := predicateArgument(predicate[0], arguments, predicate[1])
+        expected := instantiateType(predicate[2], supplied)
+        when isPresent(predicate) { contribute((self, guard), (referenceOf(narrowed), GuardKind::equality, expected, false)) }
+        when isPresent(overloads) && !isPresent(selected) { error("No overload matches this call", self) }
+        else {
+        when equal(descriptor[0], Type::function) {
+            checkArguments(descriptor[1][0], arguments, self)
+            when isPresent(template) { applyTypeArguments(self, genericType(template[0], template[1][1][1]), supplied) }
+            else {
+                annotateWithType(self, descriptor[1][1])
+                when isPresent(typeArguments) { error("This function does not accept type arguments", self) }
+            }
+        }
+        else {
+            when equal(descriptor[0], Type::any) { annotateWithType(self, anyType()) }
+            else { error("This expression is not callable", callee) }
+        }
+        }
+    }
+}
+
+export node AwaitExpression = keyword("await") value: Expression {
+    semantics {
+        annotateWithType(self, awaitedType(typeOf(value)))
+        when !equal(asyncContext(self), true) { error("An await expression requires an async function", self) }
+    }
+}
+
+node ConstructorReference = name: Name {
+    semantics {
+        ref := connectReference(self, name)
+        annotateWithType(self, typeOf(ref))
+        inheritFunctionMetadata(self, ref)
+    }
+}
+
+node ConstructorMember = base: ConstructorTarget "." name: Name {
+    semantics { annotateWithType(self, propertyType(typeOf(base), text(name))) }
+}
+
+node GroupedConstructor = "(" value: Expression ")" {
+    semantics {
+        annotateWithType(self, typeOf(value))
+        inheritFunctionMetadata(self, value)
+    }
+}
+
+node ConstructorTarget {
+    node ConstructorMember
+    node ConstructorReference
+    node GroupedConstructor
+    precedence { ConstructorMember }
+    semantics {
+        annotateWithType(self, typeOf(first(children(self))))
+        inheritFunctionMetadata(self, first(children(self)))
+        contribute((self, referenceIdentity), referenceOf(first(children(self))))
+    }
+}
+
+pattern ConstructorArguments = "(" values: Expression* |> separatedBy(",", trailing=Trailing::optional) ")"
+
+export node NewExpression = keyword("new") callee: ConstructorTarget typeArguments: CallTypeArguments? callArguments: ConstructorArguments? {
+    semantics {
+        arguments := choose(isPresent(callArguments), callArguments.values, [])
+        direct := directGenericTemplate(typeOf(callee))
+        template := choose(isPresent(direct), direct, choose(isPresent(get((callee, genericSignature))), get((callee, genericSignature)), get((referenceOf(callee), genericSignature))))
+        supplied := choose(isPresent(typeArguments), map(typeArguments.items, item => typeOf(item)), choose(isPresent(template), map(template[0], parameter => inferArgument(parameter, template[1][1][0], arguments)), []))
+        actual := typeOf(callee)
+        constructable := choose(equal(actual[0], Type::intersection), find(actual[1], member => choose(equal(member[0], Type::constructor), member, absent)), actual)
+        descriptor := choose(isPresent(template), instantiateType(template, supplied), constructable)
+        when equal(descriptor[0], Type::constructor) {
+            checkArguments(descriptor[1][0], arguments, self)
+            when isPresent(template) { applyTypeArguments(self, genericType(template[0], template[1][1][1]), supplied) }
+            else { annotateWithType(self, descriptor[1][1]) }
+        }
+        else {
+            when equal(descriptor[0], Type::any) { annotateWithType(self, anyType()) }
+            else { error("This expression is not constructable", callee) }
+        }
+    }
+}
