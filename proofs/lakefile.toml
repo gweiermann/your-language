@@ -1,0 +1,10 @@
+name = "yl-proofs"
+version = "0.1.0"
+defaultTargets = ["YL"]
+
+[[lean_lib]]
+name = "YL"
+
+[[lean_exe]]
+name = "differential"
+root = "Differential"

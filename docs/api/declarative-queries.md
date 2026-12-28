@@ -182,7 +182,7 @@ hypothetical(
 )
 ```
 
-Each assumption is a `(key, value)` tuple. Only those explicitly supplied read keys are overridden. The engine recalculates the requested answer's dependent contributions in an isolated evaluation, retaining captured outer identities. It does not copy or traverse an AST as a substitute for type relationships.
+Each assumption is a `(key, value)` tuple. Only those explicitly supplied read keys are overridden. An assumption replaces every contribution to its key; assuming `absent` removes them, so `getAll` returns an empty list there. The engine recalculates the requested answer's dependent contributions in an isolated evaluation, retaining captured outer identities. It does not copy or traverse an AST as a substitute for type relationships.
 
 Original contributions and diagnostics remain unchanged. Pure YL operations compose safely in this calculation. Native lifecycle operations cannot appear inside declarative query expressions or branches; arbitrary external actions cannot be rolled back by discarding attachment state.
 
@@ -191,6 +191,8 @@ Original contributions and diagnostics remain unchanged. Pure YL operations comp
 Lookup considers contributions in guarded branches before reporting final absence. Language authors describe the contributions and their dependencies; they do not enumerate producers or schedule retries.
 
 `get` and `getAll` await final results. A cycle that depends on final presence or absence produces a dependency diagnostic. Positive accumulation can use `facts` with `contributeAll` and reach a fixed point. `facts` must not be mistaken for a completed lookup; negative or oscillating equations are rejected when propagation fails to converge. Hypothetical evaluation has the same convergence requirement.
+
+A settled contribution or answer, including a final `absent`, never changes in a later round, and it does not depend on the order in which producers are evaluated. These guarantees are [proven in Lean](https://github.com/gweiermann/your-language/tree/main/proofs) for a model of the engine, which a test compares with the implementation.
 
 ## Rust and compiled artifacts
 
@@ -227,7 +229,7 @@ The integration tests verify separate parameter positions, nested hypothetical c
 
 `hypotheticalAll` returns all final contributions without forwarding diagnostics. `hypotheticalChecked` also forwards demanded authored diagnostic contributions. Assumptions can optionally carry a third source-origin value for precise caller underlines. Ordinary `hypothetical` and `hypotheticalAll` leave speculative diagnostics isolated. All modes preserve original contributions and use analysis-local memoization.
 
-Compound query values are bounded to 16,384 retained nodes, 128 nesting levels and one MiB of owned text per collection. Builders enforce limits before another propagation round can clone growing values. Cyclic compound construction reports a structured resource or nonconvergence diagnostic. Match distribution is limited to 4,096 combinations.
+Propagation is limited to 256 rounds, or eight per contribution in larger programs. Compound query values are bounded to 16,384 retained nodes, 128 nesting levels and one MiB of owned text per collection. Builders enforce limits before another propagation round can clone growing values. Cyclic compound construction reports a structured resource or nonconvergence diagnostic. Match distribution is limited to 4,096 combinations.
 
 ## Pure functions and recursive value matches
 
